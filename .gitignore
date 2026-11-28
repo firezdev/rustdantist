@@ -1,0 +1,16 @@
+# Rust
+/target
+
+# Python
+__pycache__/
+*.py[oc]
+*.so
+*.pyd
+build/
+dist/
+wheels/
+*.egg-info
+.pytest_cache/
+
+# Virtual environments
+.venv

@@ -1,0 +1,90 @@
+# rustdantist
+
+Optional Rust core for [pydantist](https://github.com/firezdev/pydantist).
+
+pydantist reads type annotations and builds a schema once per model;
+rustdantist turns that schema into a native validator and runs
+`from_dict` without executing Python code for built-in types.
+If rustdantist is not installed, pydantist falls back to pure Python.
+
+```bash
+pip install "pydantist[rust]"
+```
+
+## Speed
+
+`from_dict` per call, Python 3.13, compared with pydantic 2.14 `model_validate`:
+
+| Case | rustdantist | pydantic |
+|---|---|---|
+| 7 fields incl. `list[int]` ×100 and `dict[str, float]` ×20, valid types | 1.1 µs | 2.4 µs |
+| Same, every value as a string (`"30"`, `"yes"`) | 2.6 µs | 4.0 µs |
+| 3 fields | 0.14 µs | 0.53 µs |
+| 50 nested models | 5.6 µs | 13 µs |
+| `int \| None`, `int \| str` fields | 0.22 µs | 0.74 µs |
+
+## How it works
+
+rustdantist does not read annotations itself. The caller (pydantist) builds a
+**spec** — nested tuples describing every field — and passes it to `build()`.
+
+```python
+import rustdantist as rs
+
+rs.setup(error_cls, json.loads, resolver, MISSING)  # once per process
+
+validator = rs.build((
+    rs.K_MODEL, "User", User,
+    ("name", "age"),                                 # field names
+    ((rs.K_STR, "str"), (rs.K_INT, "int")),          # field specs
+    (False, False),                                  # has a class-level default
+    False,                                           # use setattr instead of __dict__
+))
+user = validator.validate({"name": "Bob", "age": "42"})
+```
+
+### Spec format (`SCHEMA_VERSION = 1`)
+
+Every node is a tuple `(kind, type_name, *args)`; `type_name` is used in error messages.
+
+| Kind | Args | Meaning |
+|---|---|---|
+| `K_ANY` | — | Value returned as is |
+| `K_STR`, `K_INT`, `K_FLOAT`, `K_BOOL`, `K_NONE` | — | Built-in scalar with lax coercion (see below) |
+| `K_LIST` | `item_spec` | `list[T]`; also accepts a JSON array string |
+| `K_DICT` | `key_spec, value_spec` | `dict[K, V]`; also accepts a JSON object string |
+| `K_UNION` | `(option_specs...), (exact_types...)` | Values whose type is in `exact_types` are returned as is, otherwise options are tried in order |
+| `K_MODEL` | `cls, names, specs, has_default, use_setattr` | Creates `cls` without calling `__init__` and fills its fields |
+| `K_MODELREF` | `cls` | Nested model; resolved lazily through `resolver(cls)`, so models may reference themselves |
+| `K_PYFUNC` | `cls_or_None, func` | Fallback to Python: returns the value if `type(value) is cls`, otherwise calls `func(value)` |
+
+### `setup(error_cls, loads, resolver, missing)`
+
+- `error_cls(value, type_name)` — exception raised when a value can't be converted.
+  If it has a `path` tuple attribute, rustdantist prepends field names and list indices to it.
+- `loads` — JSON parser used for JSON strings in `list` / `dict` fields.
+- `resolver(cls)` — returns the `Validator` of a nested model class.
+- `missing` — sentinel passed as `value` to `error_cls` when a required field is absent.
+
+### Coercion rules
+
+| To \ From | `str` | `int` | `float` | `bool` |
+|---|---|---|---|---|
+| `int` | ASCII digits with optional sign and surrounding whitespace | — | whole numbers only | `0` / `1` |
+| `float` | Rust float syntax (`"1.5"`, `"1e3"`, `"inf"`), no `_` | ✅ | — | `0.0` / `1.0` |
+| `bool` | `true t yes y on + 1` / `false f no n off - 0`, case-insensitive | `0` / `1` only | `0.0` / `1.0` only | — |
+| `str` | — | ✅ | ✅ | `"true"` / `"false"` |
+
+## Development
+
+```bash
+uv sync
+uv run maturin develop --release
+uv run pytest tests
+```
+
+## Release
+
+Wheels are built by GitHub Actions (`.github/workflows/ci.yml`) for Linux (glibc and musl),
+macOS and Windows on x86_64 and ARM, Python 3.11–3.14, and published to PyPI
+when a `v*` tag is pushed.

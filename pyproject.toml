@@ -1,0 +1,33 @@
+[build-system]
+requires = ["maturin>=1.8,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rustdantist"
+version = "0.1.0"
+description = "Optional Rust core for pydantist"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "firezdev", email = "nta16022013@gmail.com" }]
+requires-python = ">=3.11"
+dependencies = []
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+
+[project.urls]
+Repository = "https://github.com/firezdev/rustdantist"
+
+[dependency-groups]
+dev = ["maturin>=1.8,<2.0", "pytest>=8"]
+
+[tool.maturin]
+module-name = "rustdantist._core"
+python-source = "python"
+features = ["pyo3/extension-module"]
