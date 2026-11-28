@@ -1,6 +1,6 @@
 [package]
 name = "rustdantist"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Optional Rust core for pydantist"
@@ -13,6 +13,8 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = "0.30"
+# Default features only add big integer support; the "python" feature is not needed
+jiter = "0.19"
 
 [profile.release]
 opt-level = 3

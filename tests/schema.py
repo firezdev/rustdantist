@@ -85,17 +85,28 @@ def _fallback(tp: Any) -> Callable[[Any], Any]:
     return conv_custom
 
 
+def _custom_only(tp: Any) -> Callable[[Any], Any]:
+    # Fallback for built-in kinds: only user converters, the core handles the rest
+    def conv(v: Any) -> Any:
+        fn = custom.get((type(v), tp))
+        if fn is None:
+            raise UnparseableError(v, _name(tp))
+        return fn(v)
+
+    return conv
+
+
 def spec_of(tp: Any) -> tuple:
     if tp is Any:
         return (rs.K_ANY, "Any")
     if tp in _SIMPLE:
-        return (_SIMPLE[tp], _name(tp))
+        return (_SIMPLE[tp], _name(tp), _custom_only(tp))
     origin, args = get_origin(tp), get_args(tp)
     if tp is list or origin is list:
-        return (rs.K_LIST, _name(tp), spec_of(args[0] if args else Any))
+        return (rs.K_LIST, _name(tp), spec_of(args[0] if args else Any), _custom_only(list))
     if tp is dict or origin is dict:
         k, v = args if args else (Any, Any)
-        return (rs.K_DICT, _name(tp), spec_of(k), spec_of(v))
+        return (rs.K_DICT, _name(tp), spec_of(k), spec_of(v), _custom_only(dict))
     if origin is Union or origin is UnionType:
         exact = tuple(a for a in args if a in _SIMPLE)
         return (rs.K_UNION, _name(tp), tuple(spec_of(a) for a in args), exact)

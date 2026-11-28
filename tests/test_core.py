@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import gc
+import json
 from datetime import date
+from decimal import Decimal
 from enum import Enum
 from typing import Any, ClassVar
 
@@ -81,6 +83,7 @@ class IntKeys(Model):
 
 
 custom[(str, date)] = date.fromisoformat
+custom[(Decimal, int)] = int
 
 DATA = {
     "name": "Bob", "age": "42", "score": "4.5", "active": "yes", "tags": ["a"],
@@ -94,7 +97,7 @@ def addr(zip_value: Any) -> Address:
 
 
 def test_module_constants() -> None:
-    assert rustdantist.SCHEMA_VERSION == 2
+    assert rustdantist.SCHEMA_VERSION == 3
     assert rustdantist.K_MODELREF == 11
 
 
@@ -235,11 +238,128 @@ def test_no_leaks() -> None:
     for _ in range(20_000):
         User.from_dict(DATA)
     before = rss()
-    for _ in range(200_000):
+    raw, bad_raw = json.dumps(DATA), json.dumps(bad)
+    validator = resolve(User)
+    for _ in range(100_000):
         User.from_dict(DATA)
-        try:
-            User.from_dict(bad)
-        except ValueError:
-            pass
+        validator.validate_json(raw)
+        for call, arg in ((User.from_dict, bad), (validator.validate_json, bad_raw)):
+            try:
+                call(arg)
+            except ValueError:
+                pass
     # Max RSS in KB; a leak of even a few bytes per call would show here
     assert rss() - before < 2048
+
+
+# ---------- fallback, unions, JSON ----------
+
+
+class Amount(Model):
+    value: int
+    values: list[int]
+
+
+class Pair(Model):
+    a: int | float
+    b: float | int
+    c: int | None
+
+
+def test_fallback_only_for_unknown_types() -> None:
+    a = Amount.from_dict({"value": Decimal("5"), "values": [Decimal("1"), 2]})
+    assert (a.value, a.values) == (5, [1, 2])
+    # The core has a rule for str, so a wrong string never reaches the fallback
+    with pytest.raises(InvalidValueError):
+        Amount.from_dict({"value": "x", "values": []})
+    with pytest.raises(UnparseableError):
+        Amount.from_dict({"value": 1.5j, "values": []})
+
+
+def test_union_tries_next_option_without_errors() -> None:
+    p = Pair.from_dict({"a": "2.5", "b": "3", "c": "7"})
+    assert (p.a, p.b, p.c) == (2.5, 3.0, 7)
+    assert type(p.b) is float
+    with pytest.raises(UnparseableError, match="a: Unable to parse 'abc' as int | float"):
+        Pair.from_dict({"a": "abc", "b": 1, "c": None})
+
+
+class Mutating(Model):
+    items: list[Color]
+
+
+def test_list_mutated_during_validation() -> None:
+    data = ["red", "red", "red"]
+
+    def shrink(v: Any) -> Color:
+        data.clear()
+        return Color(v)
+
+    node = (rustdantist.K_PYFUNC, "Color", Color, shrink)
+    validator = rustdantist.build((rustdantist.K_LIST, "list[Color]", node))
+    with pytest.raises(RuntimeError, match="changed size"):
+        validator.validate(data)
+
+
+def plain(obj: Any) -> Any:
+    if isinstance(obj, list):
+        return [plain(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: plain(x) for k, x in obj.items()}
+    if hasattr(obj, "__dict__") and not isinstance(obj, type):
+        return {k: plain(x) for k, x in vars(obj).items()}
+    return obj
+
+
+JSON_CASES: list[tuple[type, Any]] = [
+    (User, DATA),
+    (User, {**DATA, "nick": "7", "tags": '["x", "y"]', "meta": '{"k": "2"}'}),
+    (Node, {"value": "1", "children": [{"value": 2, "children": []}, {"value": "3", "children": "[]"}]}),
+    (Dated, {"d": "2026-11-28", "anything": [1, {"a": None}], "items": [1, "x"]}),
+    (Pair, {"a": "2.5", "b": "3", "c": 7}),
+    (Address, {"city": 5, "zip": 2.0}),
+    (Address, {"city": True, "zip": "123456789012345678901234567890"}),
+    (IntKeys, {"m": {"1": "2", "3": 4}}),
+]
+
+
+@pytest.mark.parametrize(("cls", "data"), JSON_CASES)
+def test_json_matches_dict_input(cls: type, data: Any) -> None:
+    expected = plain(resolve(cls).validate(data))
+    raw = json.dumps(data)
+    assert plain(resolve(cls).validate_json(raw)) == expected
+    assert plain(resolve(cls).validate_json(raw.encode())) == expected
+
+
+JSON_ERRORS: list[tuple[type, str]] = [
+    (Address, '{"city": "a", "zip": "x"}'),
+    (Address, '{"city": "a", "zip": [1]}'),
+    (Address, '{"city": "a"}'),
+    (User, json.dumps({**DATA, "tags": ["a", [1]]})),
+    (User, json.dumps({**DATA, "address": {"city": "a"}})),
+    (User, json.dumps({**DATA, "color": "blue"})),
+    (IntKeys, '{"m": {"1": 1, "01": 2}}'),
+    (Pair, '{"a": "abc", "b": 1, "c": null}'),
+]
+
+
+@pytest.mark.parametrize(("cls", "raw"), JSON_ERRORS)
+def test_json_errors_match_dict_input(cls: type, raw: str) -> None:
+    with pytest.raises(Exception) as from_dict:
+        resolve(cls).validate(json.loads(raw))
+    with pytest.raises(Exception) as from_json:
+        resolve(cls).validate_json(raw)
+    assert type(from_json.value) is type(from_dict.value)
+    assert str(from_json.value) == str(from_dict.value)
+
+
+def test_json_specifics() -> None:
+    v = resolve(Address)
+    # A repeated key: the last one wins, like json.loads
+    assert v.validate_json('{"city": "a", "zip": 1, "zip": 2}').zip == 2
+    assert resolve(IntKeys).validate_json('{"m": {"1": 1, "1": 2}}').m == {1: 2}
+    with pytest.raises(ValueError, match="Invalid JSON"):
+        v.validate_json('{"city": ')
+    with pytest.raises(TypeError):
+        v.validate_json(123)
+    assert resolve(Pair).validate_json('{"a": NaN, "b": Infinity, "c": null}').b == float("inf")

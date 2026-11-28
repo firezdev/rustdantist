@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rustdantist"
-version = "0.2.0"
+version = "0.3.0"
 description = "Optional Rust core for pydantist"
 readme = "README.md"
 license = "MIT"
