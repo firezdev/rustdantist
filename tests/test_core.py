@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import gc
-import resource
 from datetime import date
 from enum import Enum
 from typing import Any, ClassVar
@@ -203,6 +202,9 @@ def test_input_list_not_shared() -> None:
 
 
 def test_no_leaks() -> None:
+    # Unix-only module, the test is skipped on Windows
+    resource = pytest.importorskip("resource")
+
     def rss() -> int:
         gc.collect()
         return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

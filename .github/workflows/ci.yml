@@ -92,8 +92,7 @@ jobs:
           source .venv/Scripts/activate
           uv pip install rustdantist --no-index --no-deps --find-links dist --reinstall
           uv pip install pytest
-          # resource module (leak test) is Unix-only
-          pytest tests -k "not no_leaks"
+          pytest tests
 
   macos:
     runs-on: ${{ matrix.platform.runner }}
