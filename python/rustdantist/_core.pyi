@@ -20,9 +20,10 @@ class Validator:
 
 def build(spec: tuple[Any, ...], /) -> Validator: ...
 def setup(
-    error_cls: Callable[[Any, Any], BaseException],
+    unparseable: Callable[[Any, str], BaseException],
+    invalid: Callable[[Any, str], BaseException],
+    missing: Callable[[str], BaseException],
     loads: Callable[[str], Any],
     resolver: Callable[[type], Validator],
-    missing: object,
     /,
 ) -> None: ...

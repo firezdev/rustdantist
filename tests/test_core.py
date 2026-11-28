@@ -8,7 +8,7 @@ from typing import Any, ClassVar
 import pytest
 
 import rustdantist
-from schema import Model, UnparseableError, custom, resolve
+from schema import InvalidValueError, MissingFieldError, Model, UnparseableError, custom, resolve
 
 
 class Color(Enum):
@@ -94,13 +94,13 @@ def addr(zip_value: Any) -> Address:
 
 
 def test_module_constants() -> None:
-    assert rustdantist.SCHEMA_VERSION == 1
+    assert rustdantist.SCHEMA_VERSION == 2
     assert rustdantist.K_MODELREF == 11
 
 
 def test_setup_only_once() -> None:
     with pytest.raises(TypeError):
-        rustdantist.setup(UnparseableError, None, resolve, None)
+        rustdantist.setup(UnparseableError, InvalidValueError, MissingFieldError, None, resolve)
 
 
 def test_full_model() -> None:
@@ -136,8 +136,15 @@ def test_int_coercion(value: Any, expected: int) -> None:
     assert addr(value).zip == expected
 
 
-@pytest.mark.parametrize("value", [1.5, "1_000", "١٢", float("inf"), float("nan"), "", [1]])
-def test_int_rejects(value: Any) -> None:
+@pytest.mark.parametrize("value", [1.5, "1_000", "١٢", float("inf"), float("nan"), ""])
+def test_int_invalid_value(value: Any) -> None:
+    # A rule for the source type exists, but the value is wrong
+    with pytest.raises(InvalidValueError, match="zip: Invalid int value"):
+        addr(value)
+
+
+@pytest.mark.parametrize("value", [[1], {"a": 1}, None])
+def test_int_no_converter(value: Any) -> None:
     with pytest.raises(UnparseableError, match="zip: Unable to parse"):
         addr(value)
 
@@ -148,24 +155,39 @@ def test_str_coercion() -> None:
 
 
 @pytest.mark.parametrize(
-    ("data", "message"),
+    ("data", "error", "message"),
     [
-        ({**DATA, "address": {"city": "a", "zip": "x"}}, "address.zip: Unable to parse 'x' as int"),
-        ({**DATA, "tags": ["a", [1]]}, "tags[1]: Unable to parse [1] as str"),
-        ({**DATA, "color": "blue"}, "color: Unable to parse 'blue' as Color"),
-        ({**DATA, "nick": "x"}, "nick: Unable to parse 'x' as int | None"),
-        ({**DATA, "active": "maybe"}, "active: Unable to parse 'maybe' as bool"),
+        ({**DATA, "address": {"city": "a", "zip": "x"}}, InvalidValueError, "address.zip: Invalid int value: 'x'"),
+        ({**DATA, "tags": ["a", [1]]}, UnparseableError, "tags[1]: Unable to parse [1] as str"),
+        ({**DATA, "nick": "x"}, UnparseableError, "nick: Unable to parse 'x' as int | None"),
+        ({**DATA, "active": "maybe"}, InvalidValueError, "active: Invalid bool value: 'maybe'"),
+        ({**DATA, "tags": "not json"}, InvalidValueError, "tags: Invalid list[str] value: 'not json'"),
     ],
 )
-def test_error_paths(data: dict, message: str) -> None:
-    with pytest.raises(UnparseableError) as exc:
+def test_error_kinds_and_paths(data: dict, error: type, message: str) -> None:
+    with pytest.raises(error) as exc:
         User.from_dict(data)
+    assert type(exc.value) is error
     assert str(exc.value) == message
 
 
+def test_python_converter_errors_pass_through() -> None:
+    # Enum conversion runs in Python; its own ValueError is not replaced
+    with pytest.raises(ValueError, match="'blue' is not a valid Color") as exc:
+        User.from_dict({**DATA, "color": "blue"})
+    assert exc.type is ValueError
+
+
 def test_missing_field() -> None:
-    with pytest.raises(UnparseableError, match="zip: field required"):
+    with pytest.raises(MissingFieldError, match="Missing required field 'zip'") as exc:
         Address.from_dict({"city": "a"})
+    assert not isinstance(exc.value, ValueError)
+
+
+def test_missing_nested_field_path() -> None:
+    with pytest.raises(MissingFieldError) as exc:
+        User.from_dict({**DATA, "address": {"city": "a"}})
+    assert str(exc.value) == "address: Missing required field 'zip'"
 
 
 def test_recursive_model() -> None:
@@ -193,7 +215,7 @@ def test_json_string_containers() -> None:
 
 
 def test_dict_key_collapse() -> None:
-    with pytest.raises(UnparseableError, match="m: Unable to parse"):
+    with pytest.raises(InvalidValueError, match="m: Invalid"):
         IntKeys.from_dict({"m": {"1": 1, "01": 2}})
 
 
@@ -217,7 +239,7 @@ def test_no_leaks() -> None:
         User.from_dict(DATA)
         try:
             User.from_dict(bad)
-        except UnparseableError:
+        except ValueError:
             pass
     # Max RSS in KB; a leak of even a few bytes per call would show here
     assert rss() - before < 2048

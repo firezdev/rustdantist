@@ -7,8 +7,8 @@ use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
-/// Bump on any incompatible change of the spec format
-const SCHEMA_VERSION: u32 = 1;
+/// Bump on any incompatible change of the spec format or of `setup()`
+const SCHEMA_VERSION: u32 = 2;
 
 const K_ANY: u8 = 0;
 const K_STR: u8 = 1;
@@ -23,10 +23,14 @@ const K_PYFUNC: u8 = 9;
 const K_NONE: u8 = 10;
 const K_MODELREF: u8 = 11;
 
-static ERROR_CLS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+/// unparseable(value, type_name): no conversion rule for the value's type
+static UNPARSEABLE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+/// invalid(value, type_name): a rule exists, but the value is not acceptable
+static INVALID: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+/// missing(field_name): a required field is absent
+static MISSING_FIELD: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static JSON_LOADS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static RESOLVER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-static MISSING: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 struct Node {
     kind: Kind,
@@ -54,7 +58,18 @@ enum Kind {
     PyFunc { cls: Option<Py<PyAny>>, func: Py<PyAny> },
 }
 
-type Conv<'py> = PyResult<Option<Bound<'py, PyAny>>>;
+/// Outcome of a conversion attempt
+enum Res<'py> {
+    Value(Bound<'py, PyAny>),
+    /// No conversion rule for the value's type
+    NoRule,
+    /// A rule exists, but the value is not acceptable
+    Invalid,
+}
+
+use Res::{Invalid, NoRule, Value};
+
+type Conv<'py> = PyResult<Res<'py>>;
 
 fn not_set_up() -> PyErr {
     PyTypeError::new_err("rustdantist.setup() must be called before validation")
@@ -62,27 +77,33 @@ fn not_set_up() -> PyErr {
 
 // ---------- errors ----------
 
-fn parse_error(py: Python<'_>, node: &Node, value: &Bound<'_, PyAny>) -> PyErr {
-    let Some(cls) = ERROR_CLS.get(py) else { return not_set_up() };
-    match cls.call1(py, (value, &node.tname)) {
-        Ok(exc) => PyErr::from_value(exc.into_bound(py)),
+fn raise_from<'py>(py: Python<'py>, factory: &PyOnceLock<Py<PyAny>>, args: PyResult<Bound<'py, PyTuple>>) -> PyErr {
+    let Some(f) = factory.get(py) else { return not_set_up() };
+    let args = match args {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    match f.bind(py).call1(args) {
+        Ok(exc) => PyErr::from_value(exc),
         Err(e) => e,
     }
 }
 
-/// Prepends a location (field name or index) to `path` of the configured error class
+fn conversion_error<'py>(py: Python<'py>, res: &Res<'py>, node: &Node, value: &Bound<'py, PyAny>) -> PyErr {
+    let factory = if matches!(res, NoRule) { &UNPARSEABLE } else { &INVALID };
+    raise_from(py, factory, PyTuple::new(py, [value.clone(), node.tname.bind(py).clone()]))
+}
+
+/// Prepends a location (field name or index) to the error's `path` tuple, if it has one
 fn add_path(py: Python<'_>, err: PyErr, loc: &Bound<'_, PyAny>) -> PyErr {
-    let Some(cls) = ERROR_CLS.get(py) else { return err };
     let value = err.value(py);
-    if value.is_instance(cls.bind(py)).unwrap_or(false) {
-        if let Ok(path) = value.getattr(intern!(py, "path")) {
-            if let Ok(path) = path.cast::<PyTuple>() {
-                let mut items = Vec::with_capacity(path.len() + 1);
-                items.push(loc.clone());
-                items.extend(path.iter());
-                if let Ok(new_path) = PyTuple::new(py, items) {
-                    let _ = value.setattr(intern!(py, "path"), new_path);
-                }
+    if let Ok(path) = value.getattr(intern!(py, "path")) {
+        if let Ok(path) = path.cast::<PyTuple>() {
+            let mut items = Vec::with_capacity(path.len() + 1);
+            items.push(loc.clone());
+            items.extend(path.iter());
+            if let Ok(new_path) = PyTuple::new(py, items) {
+                let _ = value.setattr(intern!(py, "path"), new_path);
             }
         }
     }
@@ -105,108 +126,112 @@ fn str_to_int<'py>(py: Python<'py>, s: &Bound<'py, PyString>) -> Conv<'py> {
     };
     // ASCII digits only: rejects "1_000", "1.5" and non-latin digits
     if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-        return Ok(None);
+        return Ok(Invalid);
     }
     if digits.len() <= 18 {
         let mut x: i64 = 0;
         for d in digits {
             x = x * 10 + (d - b'0') as i64;
         }
-        return Ok(Some(if neg { -x } else { x }.into_pyobject(py)?.into_any()));
+        return Ok(Value(if neg { -x } else { x }.into_pyobject(py)?.into_any()));
     }
-    Ok(Some(py.get_type::<PyInt>().call1((text,))?))
+    Ok(Value(py.get_type::<PyInt>().call1((text,))?))
 }
 
 fn str_to_float<'py>(py: Python<'py>, s: &Bound<'py, PyString>) -> Conv<'py> {
     match strip(s.to_str()?).parse::<f64>() {
-        Ok(d) => Ok(Some(PyFloat::new(py, d).into_any())),
-        Err(_) => Ok(None),
+        Ok(d) => Ok(Value(PyFloat::new(py, d).into_any())),
+        Err(_) => Ok(Invalid),
     }
 }
 
 const TRUE_WORDS: [&str; 7] = ["true", "t", "yes", "y", "on", "+", "1"];
 const FALSE_WORDS: [&str; 7] = ["false", "f", "no", "n", "off", "-", "0"];
 
-fn py_bool(py: Python<'_>, b: bool) -> Bound<'_, PyAny> {
-    PyBool::new(py, b).to_owned().into_any()
+fn py_bool(py: Python<'_>, b: bool) -> Res<'_> {
+    Value(PyBool::new(py, b).to_owned().into_any())
 }
 
 fn str_to_bool<'py>(py: Python<'py>, s: &Bound<'py, PyString>) -> Conv<'py> {
     let text = strip(s.to_str()?);
     if TRUE_WORDS.iter().any(|w| text.eq_ignore_ascii_case(w)) {
-        return Ok(Some(py_bool(py, true)));
+        return Ok(py_bool(py, true));
     }
     if FALSE_WORDS.iter().any(|w| text.eq_ignore_ascii_case(w)) {
-        return Ok(Some(py_bool(py, false)));
+        return Ok(py_bool(py, false));
     }
-    Ok(None)
+    Ok(Invalid)
 }
 
-// ---------- scalar conversions (Ok(None) = not convertible) ----------
+// ---------- scalar conversions ----------
 
 fn conv_str<'py>(py: Python<'py>, v: &Bound<'py, PyAny>) -> Conv<'py> {
     if let Ok(b) = v.cast_exact::<PyBool>() {
         let s = if b.is_true() { intern!(py, "true") } else { intern!(py, "false") };
-        return Ok(Some(s.clone().into_any()));
+        return Ok(Value(s.clone().into_any()));
     }
     if v.is_exact_instance_of::<PyInt>() || v.is_exact_instance_of::<PyFloat>() {
-        return Ok(Some(v.str()?.into_any()));
+        return Ok(Value(v.str()?.into_any()));
     }
-    Ok(None)
+    Ok(NoRule)
 }
 
 fn conv_int<'py>(py: Python<'py>, v: &Bound<'py, PyAny>) -> Conv<'py> {
     if let Ok(b) = v.cast_exact::<PyBool>() {
-        return Ok(Some((b.is_true() as i64).into_pyobject(py)?.into_any()));
+        return Ok(Value((b.is_true() as i64).into_pyobject(py)?.into_any()));
     }
     if let Ok(f) = v.cast_exact::<PyFloat>() {
         let d = f.value();
         if !d.is_finite() || d != d.floor() {
-            return Ok(None);
+            return Ok(Invalid);
         }
-        return unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyLong_FromDouble(d)) }.map(Some);
+        return unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyLong_FromDouble(d)) }.map(Value);
     }
     if let Ok(s) = v.cast_exact::<PyString>() {
         return str_to_int(py, s);
     }
-    Ok(None)
+    Ok(NoRule)
 }
 
 fn conv_float<'py>(py: Python<'py>, v: &Bound<'py, PyAny>) -> Conv<'py> {
     if let Ok(b) = v.cast_exact::<PyBool>() {
-        return Ok(Some(PyFloat::new(py, if b.is_true() { 1.0 } else { 0.0 }).into_any()));
+        return Ok(Value(PyFloat::new(py, if b.is_true() { 1.0 } else { 0.0 }).into_any()));
     }
     if v.is_exact_instance_of::<PyInt>() {
-        return Ok(v.extract::<f64>().ok().map(|d| PyFloat::new(py, d).into_any()));
+        // Too large for a float
+        return Ok(match v.extract::<f64>() {
+            Ok(d) => Value(PyFloat::new(py, d).into_any()),
+            Err(_) => Invalid,
+        });
     }
     if let Ok(s) = v.cast_exact::<PyString>() {
         return str_to_float(py, s);
     }
-    Ok(None)
+    Ok(NoRule)
 }
 
 fn conv_bool<'py>(py: Python<'py>, v: &Bound<'py, PyAny>) -> Conv<'py> {
     if v.is_exact_instance_of::<PyInt>() {
         return Ok(match v.extract::<i64>() {
-            Ok(0) => Some(py_bool(py, false)),
-            Ok(1) => Some(py_bool(py, true)),
-            _ => None,
+            Ok(0) => py_bool(py, false),
+            Ok(1) => py_bool(py, true),
+            _ => Invalid,
         });
     }
     if let Ok(f) = v.cast_exact::<PyFloat>() {
         let d = f.value();
-        return Ok(if d == 0.0 || d == 1.0 { Some(py_bool(py, d == 1.0)) } else { None });
+        return Ok(if d == 0.0 || d == 1.0 { py_bool(py, d == 1.0) } else { Invalid });
     }
     if let Ok(s) = v.cast_exact::<PyString>() {
         return str_to_bool(py, s);
     }
-    Ok(None)
+    Ok(NoRule)
 }
 
 // ---------- containers ----------
 
 /// JSON string -> parsed object, or None if it is not valid JSON
-fn json_loads<'py>(py: Python<'py>, v: &Bound<'py, PyAny>) -> Conv<'py> {
+fn json_loads<'py>(py: Python<'py>, v: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
     let loads = JSON_LOADS.get(py).ok_or_else(not_set_up)?;
     match loads.bind(py).call1((v,)) {
         Ok(r) => Ok(Some(r)),
@@ -222,19 +247,19 @@ fn conv_list<'py>(py: Python<'py>, item: &Node, v: &Bound<'py, PyAny>) -> Conv<'
     } else if v.is_exact_instance_of::<PyString>() {
         owned = match json_loads(py, v)? {
             Some(x) => x,
-            None => return Ok(None),
+            None => return Ok(Invalid),
         };
         match owned.cast_exact::<PyList>() {
             Ok(l) => l,
-            Err(_) => return Ok(None),
+            Err(_) => return Ok(Invalid),
         }
     } else {
-        return Ok(None);
+        return Ok(NoRule);
     };
 
     let n = list.len();
     if matches!(item.kind, Kind::Any) {
-        return Ok(Some(list.get_slice(0, n).into_any()));
+        return Ok(Value(list.get_slice(0, n).into_any()));
     }
     unsafe {
         let out_ptr = ffi::PyList_New(n as ffi::Py_ssize_t);
@@ -250,7 +275,7 @@ fn conv_list<'py>(py: Python<'py>, item: &Node, v: &Bound<'py, PyAny>) -> Conv<'
                 }
             }
         }
-        Ok(Some(out))
+        Ok(Value(out))
     }
 }
 
@@ -261,14 +286,14 @@ fn conv_dict<'py>(py: Python<'py>, key: &Node, item: &Node, v: &Bound<'py, PyAny
     } else if v.is_exact_instance_of::<PyString>() {
         owned = match json_loads(py, v)? {
             Some(x) => x,
-            None => return Ok(None),
+            None => return Ok(Invalid),
         };
         match owned.cast_exact::<PyDict>() {
             Ok(d) => d,
-            Err(_) => return Ok(None),
+            Err(_) => return Ok(Invalid),
         }
     } else {
-        return Ok(None);
+        return Ok(NoRule);
     };
 
     let out = PyDict::new(py);
@@ -279,25 +304,26 @@ fn conv_dict<'py>(py: Python<'py>, key: &Node, item: &Node, v: &Bound<'py, PyAny
     }
     // Two keys collapsed into one after conversion, e.g. "1" and "01" -> 1
     if out.len() != dict.len() {
-        return Ok(None);
+        return Ok(Invalid);
     }
-    Ok(Some(out.into_any()))
+    Ok(Value(out.into_any()))
 }
 
 fn conv_union<'py>(py: Python<'py>, exact: &[Py<PyAny>], options: &[Node], v: &Bound<'py, PyAny>) -> Conv<'py> {
     // Exact type first, so "5" stays a str for int | str
     let tp = v.get_type().as_ptr();
     if exact.iter().any(|t| t.as_ptr() == tp) {
-        return Ok(Some(v.clone()));
+        return Ok(Value(v.clone()));
     }
     for opt in options {
         match validate(py, opt, v) {
-            Ok(r) => return Ok(Some(r)),
+            Ok(r) => return Ok(Value(r)),
             Err(e) if e.is_instance_of::<PyValueError>(py) => continue,
             Err(e) => return Err(e),
         }
     }
-    Ok(None)
+    // Same as pure-Python pydantist: no option accepted the value
+    Ok(NoRule)
 }
 
 fn conv_model<'py>(
@@ -308,11 +334,11 @@ fn conv_model<'py>(
     v: &Bound<'py, PyAny>,
 ) -> Conv<'py> {
     if v.is_instance(cls.bind(py))? {
-        return Ok(Some(v.clone()));
+        return Ok(Value(v.clone()));
     }
     let data = match v.cast::<PyDict>() {
         Ok(d) => d,
-        Err(_) => return Ok(None),
+        Err(_) => return Ok(NoRule),
     };
 
     // Create the instance without calling __init__
@@ -336,11 +362,7 @@ fn conv_model<'py>(
         let x = match data.get_item(name)? {
             Some(x) => x,
             None if f.has_default => continue,
-            None => {
-                let missing = MISSING.get(py).ok_or_else(not_set_up)?;
-                let e = parse_error(py, &f.node, missing.bind(py));
-                return Err(add_path(py, e, name.as_any()));
-            }
+            None => return Err(raise_from(py, &MISSING_FIELD, PyTuple::new(py, [name]))),
         };
         let y = validate(py, &f.node, &x).map_err(|e| add_path(py, e, name.as_any()))?;
         match &values {
@@ -348,7 +370,7 @@ fn conv_model<'py>(
             None => obj.setattr(name, y)?,
         }
     }
-    Ok(Some(obj))
+    Ok(Value(obj))
 }
 
 // ---------- dispatcher ----------
@@ -384,7 +406,7 @@ fn validate<'py>(py: Python<'py>, node: &Node, v: &Bound<'py, PyAny>) -> PyResul
             if v.is_none() {
                 return Ok(v.clone());
             }
-            None
+            NoRule
         }
         Kind::List(item) => conv_list(py, item, v)?,
         Kind::Dict(key, item) => conv_dict(py, key, item, v)?,
@@ -406,7 +428,10 @@ fn validate<'py>(py: Python<'py>, node: &Node, v: &Bound<'py, PyAny>) -> PyResul
             return func.bind(py).call1((v,));
         }
     };
-    r.ok_or_else(|| parse_error(py, node, v))
+    match r {
+        Value(x) => Ok(x),
+        other => Err(conversion_error(py, &other, node, v)),
+    }
 }
 
 // ---------- schema building ----------
@@ -482,19 +507,21 @@ fn build(spec: &Bound<'_, PyAny>) -> PyResult<Validator> {
     Ok(Validator { root: build_node(spec)? })
 }
 
-/// Configures callbacks; must be called once before validation
+/// Configures error factories and callbacks; must be called once before validation
 #[pyfunction]
 fn setup(
     py: Python<'_>,
-    error_cls: Py<PyAny>,
+    unparseable: Py<PyAny>,
+    invalid: Py<PyAny>,
+    missing: Py<PyAny>,
     loads: Py<PyAny>,
     resolver: Py<PyAny>,
-    missing: Py<PyAny>,
 ) -> PyResult<()> {
-    let already = ERROR_CLS.set(py, error_cls).is_err()
+    let already = UNPARSEABLE.set(py, unparseable).is_err()
+        | INVALID.set(py, invalid).is_err()
+        | MISSING_FIELD.set(py, missing).is_err()
         | JSON_LOADS.set(py, loads).is_err()
-        | RESOLVER.set(py, resolver).is_err()
-        | MISSING.set(py, missing).is_err();
+        | RESOLVER.set(py, resolver).is_err();
     if already {
         return Err(PyTypeError::new_err("rustdantist.setup() can only be called once"));
     }

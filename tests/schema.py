@@ -15,27 +15,53 @@ import rustdantist as rs
 _SIMPLE = {str: rs.K_STR, int: rs.K_INT, float: rs.K_FLOAT, bool: rs.K_BOOL, NoneType: rs.K_NONE}
 
 
-class _Missing:
-    def __repr__(self) -> str:
-        return "<missing>"
+class _PathError:
+    """Errors in tests keep a path, to check that the core fills it in."""
+
+    path: tuple[str | int, ...] = ()
+
+    def _loc(self) -> str:
+        loc = ""
+        for p in self.path:
+            loc += f"[{p}]" if isinstance(p, int) else (f".{p}" if loc else str(p))
+        return loc
+
+    def _with_loc(self, msg: str) -> str:
+        loc = self._loc()
+        return f"{loc}: {msg}" if loc else msg
 
 
-MISSING = _Missing()
+class UnparseableError(_PathError, ValueError):
+    """No converter for the value's type."""
 
-
-class UnparseableError(ValueError):
     def __init__(self, value: Any, type_name: str):
         super().__init__(value, type_name)
         self.value = value
         self.type_name = type_name
-        self.path: tuple[str | int, ...] = ()
 
     def __str__(self) -> str:
-        loc = ""
-        for p in self.path:
-            loc += f"[{p}]" if isinstance(p, int) else (f".{p}" if loc else str(p))
-        msg = "field required" if self.value is MISSING else f"Unable to parse {self.value!r} as {self.type_name}"
-        return f"{loc}: {msg}" if loc else msg
+        return self._with_loc(f"Unable to parse {self.value!r} as {self.type_name}")
+
+
+class InvalidValueError(_PathError, ValueError):
+    """A converter exists, but the value is wrong."""
+
+    def __init__(self, value: Any, type_name: str):
+        super().__init__(value, type_name)
+        self.value = value
+        self.type_name = type_name
+
+    def __str__(self) -> str:
+        return self._with_loc(f"Invalid {self.type_name} value: {self.value!r}")
+
+
+class MissingFieldError(_PathError, KeyError):
+    def __init__(self, field: str):
+        super().__init__(field)
+        self.field = field
+
+    def __str__(self) -> str:
+        return self._with_loc(f"Missing required field {self.field!r}")
 
 
 custom: dict[tuple[type, type], Callable[[Any], Any]] = {}
@@ -47,12 +73,8 @@ def _name(tp: Any) -> str:
 
 def _fallback(tp: Any) -> Callable[[Any], Any]:
     if isinstance(tp, type) and issubclass(tp, Enum):
-        def conv_enum(v: Any) -> Any:
-            try:
-                return tp(v)
-            except ValueError:
-                raise UnparseableError(v, tp.__name__) from None
-        return conv_enum
+        # A converter exists, so a wrong value raises the Enum's own ValueError
+        return tp
 
     def conv_custom(v: Any) -> Any:
         fn = custom.get((type(v), tp))
@@ -125,4 +147,4 @@ class Model:
         cls.from_dict = classmethod(_lazy_from_dict)
 
 
-rs.setup(UnparseableError, json.loads, resolve, MISSING)
+rs.setup(UnparseableError, InvalidValueError, MissingFieldError, json.loads, resolve)

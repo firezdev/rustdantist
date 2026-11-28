@@ -31,7 +31,7 @@ rustdantist does not read annotations itself. The caller (pydantist) builds a
 ```python
 import rustdantist as rs
 
-rs.setup(error_cls, json.loads, resolver, MISSING)  # once per process
+rs.setup(UnparseableError, invalid_value, MissingFieldError, json.loads, resolver)  # once per process
 
 validator = rs.build((
     rs.K_MODEL, "User", User,
@@ -43,7 +43,7 @@ validator = rs.build((
 user = validator.validate({"name": "Bob", "age": "42"})
 ```
 
-### Spec format (`SCHEMA_VERSION = 1`)
+### Spec format (`SCHEMA_VERSION = 2`)
 
 Every node is a tuple `(kind, type_name, *args)`; `type_name` is used in error messages.
 
@@ -58,13 +58,23 @@ Every node is a tuple `(kind, type_name, *args)`; `type_name` is used in error m
 | `K_MODELREF` | `cls` | Nested model; resolved lazily through `resolver(cls)`, so models may reference themselves |
 | `K_PYFUNC` | `cls_or_None, func` | Fallback to Python: returns the value if `type(value) is cls`, otherwise calls `func(value)` |
 
-### `setup(error_cls, loads, resolver, missing)`
+### `setup(unparseable, invalid, missing, loads, resolver)`
 
-- `error_cls(value, type_name)` — exception raised when a value can't be converted.
-  If it has a `path` tuple attribute, rustdantist prepends field names and list indices to it.
+The first three arguments are factories returning the exception to raise:
+
+| Factory | Called when | Example |
+|---|---|---|
+| `unparseable(value, type_name)` | There is no conversion rule for the value's type | `[1]` → `int` |
+| `invalid(value, type_name)` | A rule exists, but the value is wrong | `"x"` → `int`, `1.5` → `int`, `"maybe"` → `bool` |
+| `missing(field_name)` | A required field is absent from the input | `{}` for a model with `zip: int` |
+
+A union fails with `unparseable` when none of its options accepts the value.
+Exceptions raised by `K_PYFUNC` callbacks propagate unchanged.
+If an exception has a `path` tuple attribute, rustdantist prepends field names
+and list indices to it; otherwise it is left as is.
+
 - `loads` — JSON parser used for JSON strings in `list` / `dict` fields.
 - `resolver(cls)` — returns the `Validator` of a nested model class.
-- `missing` — sentinel passed as `value` to `error_cls` when a required field is absent.
 
 ### Coercion rules
 
