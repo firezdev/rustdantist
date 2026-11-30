@@ -363,3 +363,34 @@ def test_json_specifics() -> None:
     with pytest.raises(TypeError):
         v.validate_json(123)
     assert resolve(Pair).validate_json('{"a": NaN, "b": Infinity, "c": null}').b == float("inf")
+
+
+# ---------- models from JSON text ----------
+
+
+@pytest.mark.parametrize("text", ['{"city": "P", "zip": "1"}', b'{"city": "P", "zip": "1"}'])
+def test_model_from_json_text(text: str | bytes) -> None:
+    u = User.from_dict({**DATA, "address": text})
+    assert type(u.address) is Address and u.address.zip == 1
+
+
+@pytest.mark.parametrize(
+    ("value", "error", "message"),
+    [
+        ('{"city": "P", "zip": "x"}', InvalidValueError, "address.zip: Invalid int value: 'x'"),
+        ('{"city": "P"', InvalidValueError, "address: Invalid Address value"),
+        ("[1, 2]", InvalidValueError, "address: Invalid Address value"),
+        (5, UnparseableError, "address: Unable to parse 5 as Address"),
+    ],
+)
+def test_model_from_json_text_errors(value: Any, error: type, message: str) -> None:
+    with pytest.raises(error) as exc:
+        User.from_dict({**DATA, "address": value})
+    assert type(exc.value) is error
+    assert str(exc.value).startswith(message)
+
+
+def test_model_as_json_string_inside_json() -> None:
+    raw = json.dumps({**DATA, "address": json.dumps({"city": "P", "zip": "1"})})
+    assert plain(resolve(User).validate_json(raw)) == plain(resolve(User).validate(json.loads(raw)))
+    assert resolve(User).validate_json(raw).address.zip == 1

@@ -478,13 +478,33 @@ fn is_instance_of(v: &Bound<'_, PyAny>, cls: &Py<PyType>) -> bool {
     unsafe { ffi::PyObject_TypeCheck(v.as_ptr(), cls.as_ptr() as *mut ffi::PyTypeObject) != 0 }
 }
 
-fn conv_model<'py>(py: Python<'py>, cls: &Py<PyType>, fields: &[Field], use_setattr: bool, v: &Bound<'py, PyAny>) -> Conv<'py> {
+fn conv_model<'py>(
+    py: Python<'py>,
+    cls: &Py<PyType>,
+    fields: &[Field],
+    index: &HashMap<String, usize>,
+    use_setattr: bool,
+    v: &Bound<'py, PyAny>,
+) -> Conv<'py> {
     if is_instance_of(v, cls) {
         return Ok(Value(v.clone()));
     }
     let data = match v.cast::<PyDict>() {
         Ok(d) => d,
-        Err(_) => return Ok(NoRule),
+        Err(_) => {
+            // JSON text, like pydantist's str/bytes -> model rules
+            let text: &[u8] = if let Ok(s) = v.cast_exact::<PyString>() {
+                s.to_str()?.as_bytes()
+            } else if let Ok(b) = v.cast_exact::<PyBytes>() {
+                b.as_bytes()
+            } else {
+                return Ok(NoRule);
+            };
+            return match JsonValue::parse(text, true) {
+                Ok(parsed @ JsonValue::Object(_)) => json_model(py, cls, fields, index, use_setattr, &parsed),
+                _ => Ok(Invalid),
+            };
+        }
     };
     let (obj, values) = new_instance(py, cls, use_setattr)?;
     for f in fields {
@@ -546,7 +566,7 @@ fn validate_res<'py>(py: Python<'py>, node: &Node, v: &Bound<'py, PyAny>) -> Con
         Kind::List(item) => conv_list(py, item, v)?,
         Kind::Dict(key, item) => conv_dict(py, key, item, v)?,
         Kind::Union { exact, options, .. } => conv_union(py, exact, options, v)?,
-        Kind::Model { cls, fields, use_setattr, .. } => conv_model(py, cls, fields, *use_setattr, v)?,
+        Kind::Model { cls, fields, index, use_setattr } => conv_model(py, cls, fields, index, *use_setattr, v)?,
         Kind::ModelRef { cls, resolved } => {
             return validate_res(py, &resolve_ref(py, cls, resolved)?.get().root, v);
         }
@@ -716,7 +736,22 @@ fn json_model<'py>(
     use_setattr: bool,
     j: &JsonValue<'_>,
 ) -> Conv<'py> {
-    let JsonValue::Object(pairs) = j else { return Ok(NoRule) };
+    let nested;
+    let pairs = match j {
+        JsonValue::Object(p) => p,
+        // A model passed as a JSON string inside JSON
+        JsonValue::Str(s) => {
+            nested = match parse_nested(s) {
+                Some(v) => v,
+                None => return Ok(Invalid),
+            };
+            match &nested {
+                JsonValue::Object(p) => p,
+                _ => return Ok(Invalid),
+            }
+        }
+        _ => return Ok(NoRule),
+    };
     // One pass over the JSON keys; a repeated key overrides the earlier one, like json.loads
     let mut found: Vec<Option<&JsonValue<'_>>> = vec![None; fields.len()];
     for (k, x) in pairs.iter() {

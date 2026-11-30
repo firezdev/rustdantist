@@ -71,7 +71,7 @@ Every node is a tuple `(kind, type_name, *args)`; `type_name` is used in error m
 | `K_LIST` | `item_spec, [fallback]` | `list[T]`; also accepts a JSON array string |
 | `K_DICT` | `key_spec, value_spec, [fallback]` | `dict[K, V]`; also accepts a JSON object string |
 | `K_UNION` | `(option_specs...), (exact_types...)` | Values whose type is in `exact_types` are returned as is, otherwise options are tried in order |
-| `K_MODEL` | `cls, names, specs, has_default, use_setattr` | Creates `cls` without calling `__init__` and fills its fields |
+| `K_MODEL` | `cls, names, specs, has_default, use_setattr` | Creates `cls` without calling `__init__` and fills its fields; also accepts a JSON object as `str` or `bytes` |
 | `K_MODELREF` | `cls` | Nested model; resolved lazily through `resolver(cls)`, so models may reference themselves |
 | `K_PYFUNC` | `cls_or_None, func` | Fallback to Python: returns the value if `type(value) is cls`, otherwise calls `func(value)` |
 
@@ -117,9 +117,19 @@ uv run pytest tests
 ## Release
 
 Wheels are built by GitHub Actions (`.github/workflows/ci.yml`) for Linux (glibc and musl),
-macOS and Windows on x86_64 and ARM, Python 3.11–3.14. Publish them from the run artifacts:
+macOS and Windows on x86_64 and ARM, Python 3.11–3.14. The workflow runs when a version
+tag is pushed (e.g. `0.3.1`, without a `v`) or manually from the Actions tab.
 
-```bash
-gh run download <run-id> --repo firezdev/rustdantist --dir dist
-uv publish dist/*/*
-```
+1. Bump `version` in `pyproject.toml` and `Cargo.toml`, commit.
+2. Tag and push:
+
+   ```bash
+   git tag 0.3.1 && git push origin main 0.3.1
+   ```
+
+3. When the run is green, publish its artifacts:
+
+   ```bash
+   gh run download <run-id> --repo firezdev/rustdantist --dir dist
+   uv publish dist/*/*
+   ```
