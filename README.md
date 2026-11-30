@@ -117,11 +117,16 @@ uv run pytest tests
 ## Release
 
 Wheels are built by GitHub Actions (`.github/workflows/ci.yml`) for Linux (glibc and musl),
-macOS and Windows on x86_64 and ARM, Python 3.11–3.14. The workflow runs when a version
-tag is pushed (e.g. `0.3.1`, without a `v`) or manually from the Actions tab.
+macOS and Windows on x86_64 and ARM, Python 3.11–3.14. The build runs only when the newest
+pushed commit starts with `bump`, or manually from the Actions tab.
 
-1. Bump `version` in `pyproject.toml` and `Cargo.toml`, commit.
-2. Tag and push:
+1. Change `version` in `pyproject.toml` and `Cargo.toml` and commit only that, as the last commit:
+
+   ```bash
+   git commit -am "bump: version 0.3.1"
+   ```
+
+2. Push it, together with a tag for the version:
 
    ```bash
    git tag 0.3.1 && git push origin main 0.3.1

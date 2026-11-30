@@ -5,8 +5,7 @@ name: CI
 
 on:
   push:
-    # Version tags like 0.3.1
-    tags: ["[0-9]+.[0-9]+.[0-9]+"]
+    branches: [main]
   # Manual run from the Actions tab
   workflow_dispatch:
 
@@ -21,7 +20,16 @@ env:
     3.14
 
 jobs:
+  # Gate: builds run only for version bump commits ("bump: version 0.3.1") or manual runs.
+  # Push the bump commit last, the check looks at the newest commit of the push.
+  check:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'bump')
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Building wheels for ${{ github.sha }}"
+
   linux:
+    needs: check
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       matrix:
@@ -62,6 +70,7 @@ jobs:
           pytest tests
 
   windows:
+    needs: check
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       matrix:
@@ -97,6 +106,7 @@ jobs:
           pytest tests
 
   macos:
+    needs: check
     runs-on: ${{ matrix.platform.runner }}
     strategy:
       matrix:
@@ -130,6 +140,7 @@ jobs:
           pytest tests
 
   sdist:
+    needs: check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
