@@ -165,7 +165,8 @@ fn index_path(py: Python<'_>, err: PyErr, i: usize) -> PyErr {
 
 #[inline]
 fn strip(s: &str) -> &str {
-    s.trim_matches(|c| c == ' ' || c == '\t' || c == '\n' || c == '\r')
+    // Same set as Python's str.strip(): Unicode whitespace plus \x1c-\x1f
+    s.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
 }
 
 #[inline]

@@ -547,3 +547,26 @@ def test_strict_items_long_list() -> None:
     assert PartlyStrict.from_dict({**PARTLY_OK, "items": items}).items == items
     with pytest.raises(StrictError, match=r"items\[999\]"):
         PartlyStrict.from_dict({**PARTLY_OK, "items": [*items[:-1], "999"]})
+
+
+# ---------- whitespace around numbers and bools ----------
+
+PY_WHITESPACE = [chr(c) for c in range(0x110000) if chr(c).isspace()]
+
+
+class Scalars(Model):
+    i: int
+    f: float
+    b: bool
+
+
+@pytest.mark.parametrize("ws", PY_WHITESPACE, ids=lambda c: f"U+{ord(c):04X}")
+def test_strips_same_whitespace_as_python(ws: str) -> None:
+    got = Scalars.from_dict({"i": f"{ws}7{ws}", "f": f"{ws}1.5{ws}", "b": f"{ws}yes{ws}"})
+    assert (got.i, got.f, got.b) == (7, 1.5, True)
+
+
+@pytest.mark.parametrize("ch", ["​", "﻿", "_"])
+def test_other_characters_not_stripped(ch: str) -> None:
+    with pytest.raises(InvalidValueError):
+        addr(f"{ch}7")
