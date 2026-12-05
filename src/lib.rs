@@ -11,7 +11,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
 /// Bump on any incompatible change of the spec format or of `setup()`
-const SCHEMA_VERSION: u32 = 3;
+const SCHEMA_VERSION: u32 = 4;
 
 const K_ANY: u8 = 0;
 const K_STR: u8 = 1;
@@ -40,23 +40,32 @@ const J_STR: u8 = 16;
 static UNPARSEABLE: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 /// invalid(value, type_name): a rule exists, but the value is not acceptable
 static INVALID: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
-/// missing(field_name): a required field is absent
+/// missing(field_info): a required field is absent; field_info comes from the spec
 static MISSING_FIELD: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+/// extra(keys): the input has keys the model doesn't know (forbid_extra)
+static EXTRA_FIELDS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static JSON_LOADS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 static RESOLVER: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
 
 struct Node {
     kind: Kind,
     tname: Py<PyAny>,
+    /// No conversions: only values of the exact type, everything else goes to the fallback
+    strict: bool,
     /// Python converter called when the core has no rule for the value's type
     fallback: Option<Py<PyAny>>,
 }
 
 struct Field {
+    /// Attribute name on the model
     name: Py<PyString>,
-    rname: String,
+    /// Key in the input data (alias or name)
+    key: Py<PyString>,
+    rkey: String,
     node: Node,
     has_default: bool,
+    /// Passed to the missing() factory
+    info: Py<PyAny>,
 }
 
 enum Kind {
@@ -69,7 +78,7 @@ enum Kind {
     List(Box<Node>),
     Dict(Box<Node>, Box<Node>),
     Union { exact: Vec<Py<PyAny>>, exact_json: u8, options: Vec<Node> },
-    Model { cls: Py<PyType>, fields: Vec<Field>, index: HashMap<String, usize>, use_setattr: bool },
+    Model { cls: Py<PyType>, fields: Vec<Field>, index: HashMap<String, usize>, forbid_extra: bool, use_setattr: bool },
     ModelRef { cls: Py<PyAny>, resolved: PyOnceLock<Py<Validator>> },
     PyFunc { cls: Option<Py<PyAny>>, func: Py<PyAny> },
 }
@@ -115,8 +124,16 @@ fn conversion_error<'py>(py: Python<'py>, res: &Res<'py>, node: &Node, value: &B
 }
 
 #[cold]
-fn missing_error<'py>(py: Python<'py>, name: &Bound<'py, PyString>) -> PyErr {
-    raise_from(py, &MISSING_FIELD, PyTuple::new(py, [name]))
+fn missing_error<'py>(py: Python<'py>, info: &Py<PyAny>) -> PyErr {
+    raise_from(py, &MISSING_FIELD, PyTuple::new(py, [info.bind(py)]))
+}
+
+#[cold]
+fn extra_error<'py>(py: Python<'py>, keys: Vec<Bound<'py, PyAny>>) -> PyErr {
+    match PyList::new(py, keys) {
+        Ok(list) => raise_from(py, &EXTRA_FIELDS, PyTuple::new(py, [list])),
+        Err(e) => e,
+    }
 }
 
 /// Prepends a location (field name or index) to the error's `path` tuple, if it has one
@@ -313,7 +330,7 @@ unsafe fn fast_item<'py>(py: Python<'py>, node: &Node, x: *mut ffi::PyObject) ->
     if already_valid(node, x) {
         return Ok(Some(Bound::from_borrowed_ptr(py, x)));
     }
-    if ffi::PyUnicode_CheckExact(x) == 0 {
+    if node.strict || ffi::PyUnicode_CheckExact(x) == 0 {
         return Ok(None);
     }
     let r = match node.kind {
@@ -340,11 +357,11 @@ fn json_loads<'py>(py: Python<'py>, v: &Bound<'py, PyAny>) -> PyResult<Option<Bo
     }
 }
 
-fn conv_list<'py>(py: Python<'py>, item: &Node, v: &Bound<'py, PyAny>) -> Conv<'py> {
+fn conv_list<'py>(py: Python<'py>, item: &Node, strict: bool, v: &Bound<'py, PyAny>) -> Conv<'py> {
     let owned;
     let list = if let Ok(l) = v.cast_exact::<PyList>() {
         l
-    } else if v.is_exact_instance_of::<PyString>() {
+    } else if !strict && v.is_exact_instance_of::<PyString>() {
         owned = match json_loads(py, v)? {
             Some(x) => x,
             None => return Ok(Invalid),
@@ -386,11 +403,11 @@ fn conv_list<'py>(py: Python<'py>, item: &Node, v: &Bound<'py, PyAny>) -> Conv<'
     }
 }
 
-fn conv_dict<'py>(py: Python<'py>, key: &Node, item: &Node, v: &Bound<'py, PyAny>) -> Conv<'py> {
+fn conv_dict<'py>(py: Python<'py>, key: &Node, item: &Node, strict: bool, v: &Bound<'py, PyAny>) -> Conv<'py> {
     let owned;
     let dict = if let Ok(d) = v.cast_exact::<PyDict>() {
         d
-    } else if v.is_exact_instance_of::<PyString>() {
+    } else if !strict && v.is_exact_instance_of::<PyString>() {
         owned = match json_loads(py, v)? {
             Some(x) => x,
             None => return Ok(Invalid),
@@ -478,19 +495,31 @@ fn is_instance_of(v: &Bound<'_, PyAny>, cls: &Py<PyType>) -> bool {
     unsafe { ffi::PyObject_TypeCheck(v.as_ptr(), cls.as_ptr() as *mut ffi::PyTypeObject) != 0 }
 }
 
-fn conv_model<'py>(
-    py: Python<'py>,
-    cls: &Py<PyType>,
-    fields: &[Field],
-    index: &HashMap<String, usize>,
+struct ModelSpec<'a> {
+    cls: &'a Py<PyType>,
+    fields: &'a [Field],
+    index: &'a HashMap<String, usize>,
+    forbid_extra: bool,
     use_setattr: bool,
-    v: &Bound<'py, PyAny>,
-) -> Conv<'py> {
-    if is_instance_of(v, cls) {
+}
+
+fn model_spec(node: &Node) -> PyResult<ModelSpec<'_>> {
+    match &node.kind {
+        Kind::Model { cls, fields, index, forbid_extra, use_setattr } => {
+            Ok(ModelSpec { cls, fields, index, forbid_extra: *forbid_extra, use_setattr: *use_setattr })
+        }
+        _ => Err(PyTypeError::new_err("resolver must return a model validator")),
+    }
+}
+
+/// `strict` belongs to the field that holds the model: it decides whether JSON text is accepted
+fn conv_model<'py>(py: Python<'py>, m: &ModelSpec<'_>, strict: bool, v: &Bound<'py, PyAny>) -> Conv<'py> {
+    if is_instance_of(v, m.cls) {
         return Ok(Value(v.clone()));
     }
     let data = match v.cast::<PyDict>() {
         Ok(d) => d,
+        Err(_) if strict => return Ok(NoRule),
         Err(_) => {
             // JSON text, like pydantist's str/bytes -> model rules
             let text: &[u8] = if let Ok(s) = v.cast_exact::<PyString>() {
@@ -501,19 +530,35 @@ fn conv_model<'py>(
                 return Ok(NoRule);
             };
             return match JsonValue::parse(text, true) {
-                Ok(parsed @ JsonValue::Object(_)) => json_model(py, cls, fields, index, use_setattr, &parsed),
+                Ok(parsed @ JsonValue::Object(_)) => json_model(py, m, false, &parsed),
                 _ => Ok(Invalid),
             };
         }
     };
-    let (obj, values) = new_instance(py, cls, use_setattr)?;
-    for f in fields {
-        let name = f.name.bind(py);
-        let x = match data.get_item(name)? {
+    if m.forbid_extra {
+        // Checked before converting anything, like the pure-Python path
+        let mut extra = Vec::new();
+        for (k, _) in data.iter() {
+            let known = match k.cast_exact::<PyString>() {
+                Ok(s) => find_field(m.fields, m.index, s.to_str()?).is_some(),
+                Err(_) => false,
+            };
+            if !known {
+                extra.push(k);
+            }
+        }
+        if !extra.is_empty() {
+            return Err(extra_error(py, extra));
+        }
+    }
+    let (obj, values) = new_instance(py, m.cls, m.use_setattr)?;
+    for f in m.fields {
+        let x = match data.get_item(f.key.bind(py))? {
             Some(x) => x,
             None if f.has_default => continue,
-            None => return Err(missing_error(py, name)),
+            None => return Err(missing_error(py, &f.info)),
         };
+        let name = f.name.bind(py);
         let y = validate(py, &f.node, &x).map_err(|e| add_path(py, e, name.as_any()))?;
         set_field(&obj, &values, name, y)?;
     }
@@ -537,25 +582,41 @@ fn validate_res<'py>(py: Python<'py>, node: &Node, v: &Bound<'py, PyAny>) -> Con
             if v.is_exact_instance_of::<PyString>() {
                 return Ok(Value(v.clone()));
             }
-            conv_str(py, v)?
+            if node.strict {
+                NoRule
+            } else {
+                conv_str(py, v)?
+            }
         }
         Kind::Int => {
             if v.is_exact_instance_of::<PyInt>() {
                 return Ok(Value(v.clone()));
             }
-            conv_int(py, v)?
+            if node.strict {
+                NoRule
+            } else {
+                conv_int(py, v)?
+            }
         }
         Kind::Float => {
             if v.is_exact_instance_of::<PyFloat>() {
                 return Ok(Value(v.clone()));
             }
-            conv_float(py, v)?
+            if node.strict {
+                NoRule
+            } else {
+                conv_float(py, v)?
+            }
         }
         Kind::Bool => {
             if v.is_exact_instance_of::<PyBool>() {
                 return Ok(Value(v.clone()));
             }
-            conv_bool(py, v)?
+            if node.strict {
+                NoRule
+            } else {
+                conv_bool(py, v)?
+            }
         }
         Kind::NoneT => {
             if v.is_none() {
@@ -563,12 +624,13 @@ fn validate_res<'py>(py: Python<'py>, node: &Node, v: &Bound<'py, PyAny>) -> Con
             }
             NoRule
         }
-        Kind::List(item) => conv_list(py, item, v)?,
-        Kind::Dict(key, item) => conv_dict(py, key, item, v)?,
+        Kind::List(item) => conv_list(py, item, node.strict, v)?,
+        Kind::Dict(key, item) => conv_dict(py, key, item, node.strict, v)?,
         Kind::Union { exact, options, .. } => conv_union(py, exact, options, v)?,
-        Kind::Model { cls, fields, index, use_setattr } => conv_model(py, cls, fields, index, *use_setattr, v)?,
+        Kind::Model { .. } => conv_model(py, &model_spec(node)?, node.strict, v)?,
         Kind::ModelRef { cls, resolved } => {
-            return validate_res(py, &resolve_ref(py, cls, resolved)?.get().root, v);
+            let validator = resolve_ref(py, cls, resolved)?;
+            conv_model(py, &model_spec(&validator.get().root)?, node.strict, v)?
         }
         Kind::PyFunc { cls, func } => {
             if let Some(c) = cls {
@@ -642,11 +704,11 @@ fn parse_nested(s: &str) -> Option<JsonValue<'_>> {
     JsonValue::parse(s.as_bytes(), true).ok()
 }
 
-fn json_list<'py>(py: Python<'py>, item: &Node, j: &JsonValue<'_>) -> Conv<'py> {
+fn json_list<'py>(py: Python<'py>, item: &Node, strict: bool, j: &JsonValue<'_>) -> Conv<'py> {
     let nested;
     let items = match j {
         JsonValue::Array(a) => a,
-        JsonValue::Str(s) => {
+        JsonValue::Str(s) if !strict => {
             nested = match parse_nested(s) {
                 Some(v) => v,
                 None => return Ok(Invalid),
@@ -671,11 +733,11 @@ fn json_list<'py>(py: Python<'py>, item: &Node, j: &JsonValue<'_>) -> Conv<'py> 
     }
 }
 
-fn json_dict<'py>(py: Python<'py>, key: &Node, item: &Node, j: &JsonValue<'_>) -> Conv<'py> {
+fn json_dict<'py>(py: Python<'py>, key: &Node, item: &Node, strict: bool, j: &JsonValue<'_>) -> Conv<'py> {
     let nested;
     let pairs = match j {
         JsonValue::Object(p) => p,
-        JsonValue::Str(s) => {
+        JsonValue::Str(s) if !strict => {
             nested = match parse_nested(s) {
                 Some(v) => v,
                 None => return Ok(Invalid),
@@ -722,25 +784,18 @@ fn json_union<'py>(py: Python<'py>, exact_json: u8, options: &[Node], j: &JsonVa
 
 fn find_field(fields: &[Field], index: &HashMap<String, usize>, key: &str) -> Option<usize> {
     if fields.len() <= LINEAR_FIELD_LOOKUP_MAX {
-        fields.iter().position(|f| f.rname == key)
+        fields.iter().position(|f| f.rkey == key)
     } else {
         index.get(key).copied()
     }
 }
 
-fn json_model<'py>(
-    py: Python<'py>,
-    cls: &Py<PyType>,
-    fields: &[Field],
-    index: &HashMap<String, usize>,
-    use_setattr: bool,
-    j: &JsonValue<'_>,
-) -> Conv<'py> {
+fn json_model<'py>(py: Python<'py>, m: &ModelSpec<'_>, strict: bool, j: &JsonValue<'_>) -> Conv<'py> {
     let nested;
     let pairs = match j {
         JsonValue::Object(p) => p,
         // A model passed as a JSON string inside JSON
-        JsonValue::Str(s) => {
+        JsonValue::Str(s) if !strict => {
             nested = match parse_nested(s) {
                 Some(v) => v,
                 None => return Ok(Invalid),
@@ -753,20 +808,28 @@ fn json_model<'py>(
         _ => return Ok(NoRule),
     };
     // One pass over the JSON keys; a repeated key overrides the earlier one, like json.loads
-    let mut found: Vec<Option<&JsonValue<'_>>> = vec![None; fields.len()];
+    let mut found: Vec<Option<&JsonValue<'_>>> = vec![None; m.fields.len()];
+    let mut extra = Vec::new();
+    let mut seen_extra = HashSet::new();
     for (k, x) in pairs.iter() {
-        if let Some(i) = find_field(fields, index, k) {
-            found[i] = Some(x);
+        match find_field(m.fields, m.index, k) {
+            Some(i) => found[i] = Some(x),
+            // Unique, in order of first appearance, like the keys of json.loads' dict
+            None if m.forbid_extra && seen_extra.insert(k.as_ref()) => extra.push(PyString::new(py, k).into_any()),
+            None => {}
         }
     }
-    let (obj, values) = new_instance(py, cls, use_setattr)?;
-    for (f, x) in fields.iter().zip(found) {
+    if !extra.is_empty() {
+        return Err(extra_error(py, extra));
+    }
+    let (obj, values) = new_instance(py, m.cls, m.use_setattr)?;
+    for (f, x) in m.fields.iter().zip(found) {
         let name = f.name.bind(py);
         let Some(x) = x else {
             if f.has_default {
                 continue;
             }
-            return Err(missing_error(py, name));
+            return Err(missing_error(py, &f.info));
         };
         let y = validate_json(py, &f.node, x).map_err(|e| add_path(py, e, name.as_any()))?;
         set_field(&obj, &values, name, y)?;
@@ -780,6 +843,7 @@ fn validate_json_res<'py>(py: Python<'py>, node: &Node, j: &JsonValue<'_>) -> Co
         Kind::Any => return json_to_py(py, j).map(Value),
         Kind::Str => match j {
             JsonValue::Str(s) => return Ok(Value(PyString::new(py, s).into_any())),
+            _ if node.strict => NoRule,
             JsonValue::Bool(b) => bool_str(py, *b),
             JsonValue::Int(i) => Value(PyString::new(py, &i.to_string()).into_any()),
             JsonValue::BigInt(b) => Value(PyString::new(py, &b.to_string()).into_any()),
@@ -790,6 +854,7 @@ fn validate_json_res<'py>(py: Python<'py>, node: &Node, j: &JsonValue<'_>) -> Co
         Kind::Int => match j {
             JsonValue::Int(i) => return Ok(Value(i.into_pyobject(py)?.into_any())),
             JsonValue::BigInt(b) => Value(big_int(py, &b.to_string())?),
+            _ if node.strict => NoRule,
             JsonValue::Float(f) => whole_float_to_int(py, *f)?,
             JsonValue::Bool(b) => Value((*b as i64).into_pyobject(py)?.into_any()),
             JsonValue::Str(s) => str_to_int(py, s)?,
@@ -797,6 +862,7 @@ fn validate_json_res<'py>(py: Python<'py>, node: &Node, j: &JsonValue<'_>) -> Co
         },
         Kind::Float => match j {
             JsonValue::Float(f) => return Ok(Value(PyFloat::new(py, *f).into_any())),
+            _ if node.strict => NoRule,
             JsonValue::Int(i) => Value(PyFloat::new(py, *i as f64).into_any()),
             JsonValue::BigInt(b) => match big_int(py, &b.to_string())?.extract::<f64>() {
                 Ok(d) => Value(PyFloat::new(py, d).into_any()),
@@ -808,6 +874,7 @@ fn validate_json_res<'py>(py: Python<'py>, node: &Node, j: &JsonValue<'_>) -> Co
         },
         Kind::Bool => match j {
             JsonValue::Bool(b) => return Ok(py_bool(py, *b)),
+            _ if node.strict => NoRule,
             JsonValue::Int(0) => py_bool(py, false),
             JsonValue::Int(1) => py_bool(py, true),
             JsonValue::Int(_) | JsonValue::BigInt(_) => Invalid,
@@ -820,12 +887,13 @@ fn validate_json_res<'py>(py: Python<'py>, node: &Node, j: &JsonValue<'_>) -> Co
             JsonValue::Null => return Ok(Value(py.None().into_bound(py))),
             _ => NoRule,
         },
-        Kind::List(item) => json_list(py, item, j)?,
-        Kind::Dict(key, item) => json_dict(py, key, item, j)?,
+        Kind::List(item) => json_list(py, item, node.strict, j)?,
+        Kind::Dict(key, item) => json_dict(py, key, item, node.strict, j)?,
         Kind::Union { exact_json, options, .. } => json_union(py, *exact_json, options, j)?,
-        Kind::Model { cls, fields, index, use_setattr } => json_model(py, cls, fields, index, *use_setattr, j)?,
+        Kind::Model { .. } => json_model(py, &model_spec(node)?, node.strict, j)?,
         Kind::ModelRef { cls, resolved } => {
-            return validate_json_res(py, &resolve_ref(py, cls, resolved)?.get().root, j);
+            let validator = resolve_ref(py, cls, resolved)?;
+            json_model(py, &model_spec(&validator.get().root)?, node.strict, j)?
         }
         // Python converters work on Python objects
         Kind::PyFunc { .. } => return validate_res(py, node, &json_to_py(py, j)?),
@@ -846,12 +914,8 @@ fn validate_json<'py>(py: Python<'py>, node: &Node, j: &JsonValue<'_>) -> PyResu
 
 // ---------- schema building ----------
 
-fn optional_obj(t: &Bound<'_, PyTuple>, i: usize) -> PyResult<Option<Py<PyAny>>> {
-    if i >= t.len() {
-        return Ok(None);
-    }
-    let x = t.get_item(i)?;
-    Ok(if x.is_none() { None } else { Some(x.unbind()) })
+fn optional_obj(x: Bound<'_, PyAny>) -> Option<Py<PyAny>> {
+    if x.is_none() { None } else { Some(x.unbind()) }
 }
 
 fn exact_json_mask(py: Python<'_>, exact: &[Py<PyAny>]) -> u8 {
@@ -873,69 +937,60 @@ fn exact_json_mask(py: Python<'_>, exact: &[Py<PyAny>]) -> u8 {
     mask
 }
 
+/// Every node is a tuple (kind, type_name, strict, fallback, *args)
 fn build_node(spec: &Bound<'_, PyAny>) -> PyResult<Node> {
     let py = spec.py();
     let t = spec.cast::<PyTuple>()?;
     let kind_id: u8 = t.get_item(0)?.extract()?;
     let tname = t.get_item(1)?.unbind();
-    let mut fallback = None;
+    let strict = t.get_item(2)?.is_truthy()?;
+    let fallback = optional_obj(t.get_item(3)?);
+    let arg = |i: usize| t.get_item(4 + i);
     let kind = match kind_id {
         K_ANY => Kind::Any,
-        K_STR | K_INT | K_FLOAT | K_BOOL | K_NONE => {
-            fallback = optional_obj(t, 2)?;
-            match kind_id {
-                K_STR => Kind::Str,
-                K_INT => Kind::Int,
-                K_FLOAT => Kind::Float,
-                K_BOOL => Kind::Bool,
-                _ => Kind::NoneT,
-            }
-        }
-        K_LIST => {
-            fallback = optional_obj(t, 3)?;
-            Kind::List(Box::new(build_node(&t.get_item(2)?)?))
-        }
-        K_DICT => {
-            fallback = optional_obj(t, 4)?;
-            Kind::Dict(Box::new(build_node(&t.get_item(2)?)?), Box::new(build_node(&t.get_item(3)?)?))
-        }
+        K_STR => Kind::Str,
+        K_INT => Kind::Int,
+        K_FLOAT => Kind::Float,
+        K_BOOL => Kind::Bool,
+        K_NONE => Kind::NoneT,
+        K_LIST => Kind::List(Box::new(build_node(&arg(0)?)?)),
+        K_DICT => Kind::Dict(Box::new(build_node(&arg(0)?)?), Box::new(build_node(&arg(1)?)?)),
         K_UNION => {
-            let opts = t.get_item(2)?;
+            let opts = arg(0)?;
             let options = opts.cast::<PyTuple>()?.iter().map(|o| build_node(&o)).collect::<PyResult<Vec<_>>>()?;
-            let exact_obj = t.get_item(3)?;
+            let exact_obj = arg(1)?;
             let exact: Vec<Py<PyAny>> = exact_obj.cast::<PyTuple>()?.iter().map(|x| x.unbind()).collect();
             let exact_json = exact_json_mask(py, &exact);
             Kind::Union { exact, exact_json, options }
         }
         K_MODEL => {
-            let cls = t.get_item(2)?.cast_into::<PyType>()?.unbind();
-            let names = t.get_item(3)?;
-            let specs = t.get_item(4)?;
-            let defaults = t.get_item(5)?;
-            let (names, specs, defaults) =
-                (names.cast::<PyTuple>()?, specs.cast::<PyTuple>()?, defaults.cast::<PyTuple>()?);
-            let mut fields = Vec::with_capacity(names.len());
+            let cls = arg(0)?.cast_into::<PyType>()?.unbind();
+            // Each field is (name, key, node, has_default, info)
+            let specs = arg(1)?;
+            let specs = specs.cast::<PyTuple>()?;
+            let mut fields = Vec::with_capacity(specs.len());
             let mut index = HashMap::new();
-            for i in 0..names.len() {
-                let rname: String = names.get_item(i)?.extract()?;
-                index.insert(rname.clone(), i);
+            for (i, f) in specs.iter().enumerate() {
+                let f = f.cast::<PyTuple>()?;
+                let name: String = f.get_item(0)?.extract()?;
+                let rkey: String = f.get_item(1)?.extract()?;
+                index.insert(rkey.clone(), i);
                 fields.push(Field {
-                    name: PyString::intern(py, &rname).unbind(),
-                    rname,
-                    node: build_node(&specs.get_item(i)?)?,
-                    has_default: defaults.get_item(i)?.is_truthy()?,
+                    name: PyString::intern(py, &name).unbind(),
+                    key: PyString::intern(py, &rkey).unbind(),
+                    rkey,
+                    node: build_node(&f.get_item(2)?)?,
+                    has_default: f.get_item(3)?.is_truthy()?,
+                    info: f.get_item(4)?.unbind(),
                 });
             }
-            Kind::Model { cls, fields, index, use_setattr: t.get_item(6)?.is_truthy()? }
+            Kind::Model { cls, fields, index, forbid_extra: arg(2)?.is_truthy()?, use_setattr: arg(3)?.is_truthy()? }
         }
-        K_MODELREF => Kind::ModelRef { cls: t.get_item(2)?.unbind(), resolved: PyOnceLock::new() },
-        K_PYFUNC => {
-            let c = t.get_item(2)?;
-            Kind::PyFunc { cls: if c.is_none() { None } else { Some(c.unbind()) }, func: t.get_item(3)?.unbind() }
-        }
+        K_MODELREF => Kind::ModelRef { cls: arg(0)?.unbind(), resolved: PyOnceLock::new() },
+        K_PYFUNC => Kind::PyFunc { cls: optional_obj(arg(0)?), func: arg(1)?.unbind() },
         _ => return Err(PyTypeError::new_err(format!("unknown node kind: {kind_id}"))),
     };
-    Ok(Node { kind, tname, fallback })
+    Ok(Node { kind, tname, strict, fallback })
 }
 
 // ---------- Python API ----------
@@ -982,12 +1037,14 @@ fn setup(
     unparseable: Py<PyAny>,
     invalid: Py<PyAny>,
     missing: Py<PyAny>,
+    extra: Py<PyAny>,
     loads: Py<PyAny>,
     resolver: Py<PyAny>,
 ) -> PyResult<()> {
     let already = UNPARSEABLE.set(py, unparseable).is_err()
         | INVALID.set(py, invalid).is_err()
         | MISSING_FIELD.set(py, missing).is_err()
+        | EXTRA_FIELDS.set(py, extra).is_err()
         | JSON_LOADS.set(py, loads).is_err()
         | RESOLVER.set(py, resolver).is_err();
     if already {

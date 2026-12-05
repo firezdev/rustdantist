@@ -5,12 +5,22 @@ import json
 from datetime import date
 from decimal import Decimal
 from enum import Enum
-from typing import Any, ClassVar
+from typing import Annotated, Any, ClassVar
 
 import pytest
 
 import rustdantist
-from schema import InvalidValueError, MissingFieldError, Model, UnparseableError, custom, resolve
+from schema import (
+    Alias,
+    ExtraFieldError,
+    InvalidValueError,
+    MissingFieldError,
+    Model,
+    StrictError,
+    UnparseableError,
+    custom,
+    resolve,
+)
 
 
 class Color(Enum):
@@ -97,13 +107,13 @@ def addr(zip_value: Any) -> Address:
 
 
 def test_module_constants() -> None:
-    assert rustdantist.SCHEMA_VERSION == 3
+    assert rustdantist.SCHEMA_VERSION == 4
     assert rustdantist.K_MODELREF == 11
 
 
 def test_setup_only_once() -> None:
     with pytest.raises(TypeError):
-        rustdantist.setup(UnparseableError, InvalidValueError, MissingFieldError, None, resolve)
+        rustdantist.setup(UnparseableError, InvalidValueError, MissingFieldError, None, None, resolve)
 
 
 def test_full_model() -> None:
@@ -295,8 +305,8 @@ def test_list_mutated_during_validation() -> None:
         data.clear()
         return Color(v)
 
-    node = (rustdantist.K_PYFUNC, "Color", Color, shrink)
-    validator = rustdantist.build((rustdantist.K_LIST, "list[Color]", node))
+    node = (rustdantist.K_PYFUNC, "Color", False, None, Color, shrink)
+    validator = rustdantist.build((rustdantist.K_LIST, "list[Color]", False, None, node))
     with pytest.raises(RuntimeError, match="changed size"):
         validator.validate(data)
 
@@ -306,7 +316,7 @@ def plain(obj: Any) -> Any:
         return [plain(x) for x in obj]
     if isinstance(obj, dict):
         return {k: plain(x) for k, x in obj.items()}
-    if hasattr(obj, "__dict__") and not isinstance(obj, type):
+    if hasattr(obj, "__dict__") and not isinstance(obj, (type, Enum)):
         return {k: plain(x) for k, x in vars(obj).items()}
     return obj
 
@@ -394,3 +404,98 @@ def test_model_as_json_string_inside_json() -> None:
     raw = json.dumps({**DATA, "address": json.dumps({"city": "P", "zip": "1"})})
     assert plain(resolve(User).validate_json(raw)) == plain(resolve(User).validate(json.loads(raw)))
     assert resolve(User).validate_json(raw).address.zip == 1
+
+
+# ---------- alias, forbid_extra, strict ----------
+
+
+class Person(Model, forbid_extra=True):
+    user_name: Annotated[str, Alias("userName")]
+    age: int
+
+
+def both(cls: type, data: Any) -> list[Any]:
+    """Result or error of validate() and validate_json() for the same data."""
+    out = []
+    for call, arg in ((resolve(cls).validate, data), (resolve(cls).validate_json, json.dumps(data))):
+        try:
+            out.append(plain(call(arg)))
+        except Exception as e:
+            out.append((type(e), str(e)))
+    return out
+
+
+def test_alias_reads_key_and_sets_attribute() -> None:
+    for got in both(Person, {"userName": "Bob", "age": "30"}):
+        assert got == {"user_name": "Bob", "age": 30}
+
+
+def test_alias_missing_reports_key() -> None:
+    for got in both(Person, {"age": 1}):
+        assert got == (MissingFieldError, "Missing required field 'userName'")
+
+
+def test_forbid_extra_lists_unknown_keys_in_order() -> None:
+    for got in both(Person, {"userName": "a", "age": 1, "z": 1, "user_name": 2}):
+        assert got == (ExtraFieldError, "Unexpected fields: ['z', 'user_name']")
+
+
+def test_forbid_extra_is_checked_before_fields() -> None:
+    for got in both(Person, {"age": "x", "z": 1}):
+        assert got[0] is ExtraFieldError
+
+
+def test_forbid_extra_non_str_key() -> None:
+    with pytest.raises(ExtraFieldError):
+        Person.from_dict({"userName": "a", "age": 1, 5: 1})
+
+
+def test_extra_keys_allowed_by_default() -> None:
+    assert Address.from_dict({"city": "a", "zip": 1, "other": 2}).zip == 1
+
+
+class StrictAddress(Model, strict=True):
+    city: str
+    zip: int
+
+
+class StrictUser(Model, strict=True):
+    age: int
+    score: float
+    tags: list[int]
+    nick: int | None
+    color: Color
+    address: StrictAddress
+
+
+STRICT_OK = {"age": 1, "score": 1.5, "tags": [1, 2], "nick": None, "color": "red", "address": {"city": "a", "zip": 1}}
+
+
+def test_strict_accepts_exact_types_enum_and_nested_dict() -> None:
+    for got in both(StrictUser, STRICT_OK):
+        assert got == {**STRICT_OK, "color": Color.RED, "address": {"city": "a", "zip": 1}}
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"age": "30"}, StrictError),
+        ({"age": True}, StrictError),
+        ({"age": 1.0}, StrictError),
+        ({"score": 1}, StrictError),
+        ({"tags": [1, "2"]}, StrictError),
+        ({"tags": "[1]"}, StrictError),
+        ({"address": '{"city": "a", "zip": 1}'}, StrictError),
+        ({"address": {"city": "a", "zip": "1"}}, StrictError),
+        ({"nick": "5"}, UnparseableError),
+    ],
+)
+def test_strict_rejects_conversions(change: dict, error: type) -> None:
+    for got in both(StrictUser, {**STRICT_OK, **change}):
+        assert isinstance(got, tuple) and issubclass(got[0], error), got
+
+
+def test_strict_error_path() -> None:
+    with pytest.raises(StrictError) as exc:
+        StrictUser.from_dict({**STRICT_OK, "tags": [1, "2"]})
+    assert str(exc.value) == "tags[1]: Strict mode: '2' is not int"

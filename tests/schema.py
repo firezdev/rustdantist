@@ -8,7 +8,7 @@ import json
 import sys
 from enum import Enum
 from types import NoneType, UnionType
-from typing import Any, Callable, ClassVar, Union, get_args, get_origin, get_type_hints
+from typing import Annotated, Any, Callable, ClassVar, Union, get_args, get_origin, get_type_hints
 
 import rustdantist as rs
 
@@ -55,6 +55,27 @@ class InvalidValueError(_PathError, ValueError):
         return self._with_loc(f"Invalid {self.type_name} value: {self.value!r}")
 
 
+class StrictError(UnparseableError):
+    """strict=True and the value doesn't have the exact type."""
+
+    def __str__(self) -> str:
+        return self._with_loc(f"Strict mode: {self.value!r} is not {self.type_name}")
+
+
+class ExtraFieldError(_PathError, KeyError):
+    def __init__(self, keys: list):
+        super().__init__(keys)
+        self.keys = keys
+
+    def __str__(self) -> str:
+        return self._with_loc(f"Unexpected fields: {self.keys!r}")
+
+
+class Alias:
+    def __init__(self, key: str):
+        self.key = key
+
+
 class MissingFieldError(_PathError, KeyError):
     def __init__(self, field: str):
         super().__init__(field)
@@ -71,23 +92,19 @@ def _name(tp: Any) -> str:
     return tp.__name__ if isinstance(tp, type) else str(tp)
 
 
-def _fallback(tp: Any) -> Callable[[Any], Any]:
+def _fallback(tp: Any, strict: bool) -> Callable[[Any], Any]:
     if isinstance(tp, type) and issubclass(tp, Enum):
-        # A converter exists, so a wrong value raises the Enum's own ValueError
+        # Building an Enum from its value is allowed even in strict mode;
+        # a wrong value raises the Enum's own ValueError
         return tp
-
-    def conv_custom(v: Any) -> Any:
-        fn = custom.get((type(v), tp))
-        if fn is None:
-            raise UnparseableError(v, _name(tp))
-        return fn(v)
-
-    return conv_custom
+    return _custom_only(tp, strict)
 
 
-def _custom_only(tp: Any) -> Callable[[Any], Any]:
-    # Fallback for built-in kinds: only user converters, the core handles the rest
+def _custom_only(tp: Any, strict: bool) -> Callable[[Any], Any]:
+    # Fallback for built-in kinds: user converters, or a strict-mode error
     def conv(v: Any) -> Any:
+        if strict:
+            raise StrictError(v, _name(tp))
         fn = custom.get((type(v), tp))
         if fn is None:
             raise UnparseableError(v, _name(tp))
@@ -96,23 +113,24 @@ def _custom_only(tp: Any) -> Callable[[Any], Any]:
     return conv
 
 
-def spec_of(tp: Any) -> tuple:
+def spec_of(tp: Any, strict: bool = False) -> tuple:
     if tp is Any:
-        return (rs.K_ANY, "Any")
+        return (rs.K_ANY, "Any", strict, None)
     if tp in _SIMPLE:
-        return (_SIMPLE[tp], _name(tp), _custom_only(tp))
+        return (_SIMPLE[tp], _name(tp), strict, _custom_only(tp, strict))
     origin, args = get_origin(tp), get_args(tp)
     if tp is list or origin is list:
-        return (rs.K_LIST, _name(tp), spec_of(args[0] if args else Any), _custom_only(list))
+        item = spec_of(args[0] if args else Any, strict)
+        return (rs.K_LIST, _name(tp), strict, _custom_only(tp, strict), item)
     if tp is dict or origin is dict:
         k, v = args if args else (Any, Any)
-        return (rs.K_DICT, _name(tp), spec_of(k), spec_of(v), _custom_only(dict))
+        return (rs.K_DICT, _name(tp), strict, _custom_only(tp, strict), spec_of(k, strict), spec_of(v, strict))
     if origin is Union or origin is UnionType:
         exact = tuple(a for a in args if a in _SIMPLE)
-        return (rs.K_UNION, _name(tp), tuple(spec_of(a) for a in args), exact)
+        return (rs.K_UNION, _name(tp), strict, None, tuple(spec_of(a, strict) for a in args), exact)
     if isinstance(tp, type) and issubclass(tp, Model):
-        return (rs.K_MODELREF, tp.__name__, tp)
-    return (rs.K_PYFUNC, _name(tp), tp if isinstance(tp, type) else None, _fallback(tp))
+        return (rs.K_MODELREF, tp.__name__, strict, _custom_only(tp, strict), tp)
+    return (rs.K_PYFUNC, _name(tp), strict, None, tp if isinstance(tp, type) else None, _fallback(tp, strict))
 
 
 def _needs_setattr(cls: type, names: tuple[str, ...]) -> bool:
@@ -126,19 +144,26 @@ def _needs_setattr(cls: type, names: tuple[str, ...]) -> bool:
 def resolve(cls: type) -> rs.Validator:
     validator = cls.__dict__.get("_rs_validator")
     if validator is None:
-        fields = [
-            (name, tp)
-            for name, tp in get_type_hints(cls).items()
-            if tp is not ClassVar and get_origin(tp) is not ClassVar
-        ]
-        names = tuple(sys.intern(n) for n, _ in fields)
+        specs = []
+        for name, tp in get_type_hints(cls, include_extras=True).items():
+            if tp is ClassVar or get_origin(tp) is ClassVar:
+                continue
+            key = name
+            if get_origin(tp) is Annotated:
+                tp, *meta = get_args(tp)
+                key = next((m.key for m in meta if isinstance(m, Alias)), name)
+            node = spec_of(tp, cls._strict)
+            # (name, key, node, has_default, info for the missing() factory)
+            specs.append((sys.intern(name), key, node, hasattr(cls, name), key))
+        names = tuple(f[0] for f in specs)
         validator = rs.build((
             rs.K_MODEL,
             cls.__name__,
+            False,
+            None,
             cls,
-            names,
-            tuple(spec_of(tp) for _, tp in fields),
-            tuple(hasattr(cls, n) for n in names),
+            tuple(specs),
+            cls._forbid_extra,
             _needs_setattr(cls, names),
         ))
         type.__setattr__(cls, "_rs_validator", validator)
@@ -152,10 +177,15 @@ def _lazy_from_dict(cls: type, data: dict) -> Any:
 
 
 class Model:
-    def __init_subclass__(cls, **kwargs: Any) -> None:
+    _strict: ClassVar[bool] = False
+    _forbid_extra: ClassVar[bool] = False
+
+    def __init_subclass__(cls, strict: bool = False, forbid_extra: bool = False, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
+        cls._strict = strict
+        cls._forbid_extra = forbid_extra
         # Own entry per class, so a subclass never reuses its parent's validator
         cls.from_dict = classmethod(_lazy_from_dict)
 
 
-rs.setup(UnparseableError, InvalidValueError, MissingFieldError, json.loads, resolve)
+rs.setup(UnparseableError, InvalidValueError, MissingFieldError, ExtraFieldError, json.loads, resolve)

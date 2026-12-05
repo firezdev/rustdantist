@@ -44,53 +44,61 @@ rustdantist does not read annotations itself. The caller (pydantist) builds a
 ```python
 import rustdantist as rs
 
-rs.setup(UnparseableError, invalid_value, MissingFieldError, json.loads, resolver)  # once per process
+# once per process
+rs.setup(UnparseableError, invalid_value, MissingFieldError, ExtraFieldError, json.loads, resolver)
 
 validator = rs.build((
-    rs.K_MODEL, "User", User,
-    ("name", "age"),                                 # field names
-    ((rs.K_STR, "str"), (rs.K_INT, "int")),          # field specs
-    (False, False),                                  # has a class-level default
+    rs.K_MODEL, "User", False, None,                 # kind, type name, strict, fallback
+    User,
+    (
+        # (attribute name, key in the input, node, has_default, info for missing())
+        ("user_name", "userName", (rs.K_STR, "str", False, None), False, "userName"),
+        ("age", "age", (rs.K_INT, "int", False, None), False, "age"),
+    ),
+    True,                                            # forbid_extra
     False,                                           # use setattr instead of __dict__
 ))
-user = validator.validate({"name": "Bob", "age": "42"})
-user = validator.validate_json(b'{"name": "Bob", "age": "42"}')  # str or bytes
+user = validator.validate({"userName": "Bob", "age": "42"})
+user = validator.validate_json(b'{"userName": "Bob", "age": "42"}')  # str or bytes
 ```
 
 `validate_json` follows the same rules as `validate(json.loads(data))` and raises the
 same errors; invalid JSON raises `ValueError`.
 
-### Spec format (`SCHEMA_VERSION = 3`)
+### Spec format (`SCHEMA_VERSION = 4`)
 
-Every node is a tuple `(kind, type_name, *args)`; `type_name` is used in error messages.
+Every node is a tuple `(kind, type_name, strict, fallback, *args)`:
+
+- `type_name` is used in error messages;
+- `strict=True` turns off all conversions in the core: a value of another type goes to `fallback`;
+- `fallback` is an optional Python callable for values the core does not accept
+  (e.g. an `Enum` member for a `str` field). It is never called when the core has a rule,
+  so `"x"` for a lax `int` field still raises the `invalid` error.
 
 | Kind | Args | Meaning |
 |---|---|---|
 | `K_ANY` | — | Value returned as is |
-| `K_STR`, `K_INT`, `K_FLOAT`, `K_BOOL`, `K_NONE` | `[fallback]` | Built-in scalar with lax coercion (see below) |
-| `K_LIST` | `item_spec, [fallback]` | `list[T]`; also accepts a JSON array string |
-| `K_DICT` | `key_spec, value_spec, [fallback]` | `dict[K, V]`; also accepts a JSON object string |
+| `K_STR`, `K_INT`, `K_FLOAT`, `K_BOOL`, `K_NONE` | — | Built-in scalar with lax coercion (see below) |
+| `K_LIST` | `item_spec` | `list[T]`; also accepts a JSON array string unless strict |
+| `K_DICT` | `key_spec, value_spec` | `dict[K, V]`; also accepts a JSON object string unless strict |
 | `K_UNION` | `(option_specs...), (exact_types...)` | Values whose type is in `exact_types` are returned as is, otherwise options are tried in order |
-| `K_MODEL` | `cls, names, specs, has_default, use_setattr` | Creates `cls` without calling `__init__` and fills its fields; also accepts a JSON object as `str` or `bytes` |
+| `K_MODEL` | `cls, fields, forbid_extra, use_setattr` | Creates `cls` without calling `__init__`; each field is `(name, key, node, has_default, info)`. Also accepts a JSON object as `str` or `bytes` unless strict |
 | `K_MODELREF` | `cls` | Nested model; resolved lazily through `resolver(cls)`, so models may reference themselves |
-| `K_PYFUNC` | `cls_or_None, func` | Fallback to Python: returns the value if `type(value) is cls`, otherwise calls `func(value)` |
+| `K_PYFUNC` | `cls_or_None, func` | Python converter: returns the value if `type(value) is cls`, otherwise calls `func(value)` |
 
-`fallback` is an optional Python callable for values whose type the core has no rule for
-(e.g. an `Enum` member for a `str` field). It is never called when the core has a rule,
-so `"x"` for an `int` field still raises the `invalid` error.
+### `setup(unparseable, invalid, missing, extra, loads, resolver)`
 
-### `setup(unparseable, invalid, missing, loads, resolver)`
-
-The first three arguments are factories returning the exception to raise:
+The first four arguments are factories returning the exception to raise:
 
 | Factory | Called when | Example |
 |---|---|---|
 | `unparseable(value, type_name)` | There is no conversion rule for the value's type | `[1]` → `int` |
 | `invalid(value, type_name)` | A rule exists, but the value is wrong | `"x"` → `int`, `1.5` → `int`, `"maybe"` → `bool` |
-| `missing(field_name)` | A required field is absent from the input | `{}` for a model with `zip: int` |
+| `missing(info)` | A required field is absent from the input; `info` is the field's last spec item | `{}` for a model with `zip: int` |
+| `extra(keys)` | `forbid_extra` and the input has unknown keys (checked before any field) | `{"zip": 1, "x": 2}` |
 
 A union fails with `unparseable` when none of its options accepts the value.
-Exceptions raised by `K_PYFUNC` callbacks propagate unchanged.
+Exceptions raised by `fallback` and `K_PYFUNC` callbacks propagate unchanged.
 If an exception has a `path` tuple attribute, rustdantist prepends field names
 and list indices to it; otherwise it is left as is.
 
