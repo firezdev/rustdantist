@@ -14,6 +14,7 @@ from schema import (
     Alias,
     ExtraFieldError,
     InvalidValueError,
+    STRICT,
     MissingFieldError,
     Model,
     StrictError,
@@ -499,3 +500,50 @@ def test_strict_error_path() -> None:
     with pytest.raises(StrictError) as exc:
         StrictUser.from_dict({**STRICT_OK, "tags": [1, "2"]})
     assert str(exc.value) == "tags[1]: Strict mode: '2' is not int"
+
+
+# ---------- strict on single nodes ----------
+
+
+class PartlyStrict(Model):
+    exact: Annotated[int, STRICT]
+    lax: int
+    items: list[Annotated[int, STRICT]]
+    values: dict[str, Annotated[float, STRICT]]
+
+
+PARTLY_OK = {"exact": 1, "lax": "2", "items": [1, 2], "values": {"a": 1.5}}
+
+
+def test_strict_field_in_lax_model() -> None:
+    for got in both(PartlyStrict, PARTLY_OK):
+        assert got == {"exact": 1, "lax": 2, "items": [1, 2], "values": {"a": 1.5}}
+    for got in both(PartlyStrict, {**PARTLY_OK, "exact": "1"}):
+        assert got == (StrictError, "exact: Strict mode: '1' is not int")
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"items": [1, "2"]}, "items[1]: Strict mode: '2' is not int"),
+        ({"items": [1, True]}, "items[1]: Strict mode: True is not int"),
+        ({"items": [1, 2.0]}, "items[1]: Strict mode: 2.0 is not int"),
+        ({"values": {"a": 1}}, "values.a: Strict mode: 1 is not float"),
+    ],
+)
+def test_strict_items_in_lax_container(change: dict, message: str) -> None:
+    for got in both(PartlyStrict, {**PARTLY_OK, **change}):
+        assert got == (StrictError, message)
+
+
+def test_lax_container_of_strict_items_accepts_json_string() -> None:
+    got = PartlyStrict.from_dict({**PARTLY_OK, "items": "[1, 2]"})
+    assert got.items == [1, 2]
+
+
+def test_strict_items_long_list() -> None:
+    # Long lists take the fast path for items; strict items must not use it
+    items = list(range(1000))
+    assert PartlyStrict.from_dict({**PARTLY_OK, "items": items}).items == items
+    with pytest.raises(StrictError, match=r"items\[999\]"):
+        PartlyStrict.from_dict({**PARTLY_OK, "items": [*items[:-1], "999"]})

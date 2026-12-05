@@ -76,6 +76,13 @@ class Alias:
         self.key = key
 
 
+class StrictMark:
+    """Annotated[int, STRICT] makes one node strict, like pydantist's field Config."""
+
+
+STRICT = StrictMark()
+
+
 class MissingFieldError(_PathError, KeyError):
     def __init__(self, field: str):
         super().__init__(field)
@@ -114,6 +121,9 @@ def _custom_only(tp: Any, strict: bool) -> Callable[[Any], Any]:
 
 
 def spec_of(tp: Any, strict: bool = False) -> tuple:
+    if get_origin(tp) is Annotated:
+        tp, *meta = get_args(tp)
+        return spec_of(tp, strict or any(isinstance(m, StrictMark) for m in meta))
     if tp is Any:
         return (rs.K_ANY, "Any", strict, None)
     if tp in _SIMPLE:
@@ -150,8 +160,7 @@ def resolve(cls: type) -> rs.Validator:
                 continue
             key = name
             if get_origin(tp) is Annotated:
-                tp, *meta = get_args(tp)
-                key = next((m.key for m in meta if isinstance(m, Alias)), name)
+                key = next((m.key for m in get_args(tp)[1:] if isinstance(m, Alias)), name)
             node = spec_of(tp, cls._strict)
             # (name, key, node, has_default, info for the missing() factory)
             specs.append((sys.intern(name), key, node, hasattr(cls, name), key))
