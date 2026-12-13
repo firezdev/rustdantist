@@ -15,6 +15,7 @@ from schema import (
     ExtraFieldError,
     InvalidValueError,
     STRICT,
+    STRICT_SUBCLASSES,
     MissingFieldError,
     Model,
     StrictError,
@@ -108,13 +109,15 @@ def addr(zip_value: Any) -> Address:
 
 
 def test_module_constants() -> None:
-    assert rustdantist.SCHEMA_VERSION == 4
-    assert rustdantist.K_MODELREF == 11
+    assert rustdantist.SCHEMA_VERSION == 5
+    assert rustdantist.K_STRICT == 12
 
 
 def test_setup_only_once() -> None:
     with pytest.raises(TypeError):
-        rustdantist.setup(UnparseableError, InvalidValueError, MissingFieldError, None, None, resolve)
+        rustdantist.setup(
+            UnparseableError, InvalidValueError, StrictError, MissingFieldError, None, None, resolve, Model
+        )
 
 
 def test_full_model() -> None:
@@ -306,8 +309,8 @@ def test_list_mutated_during_validation() -> None:
         data.clear()
         return Color(v)
 
-    node = (rustdantist.K_PYFUNC, "Color", False, None, Color, shrink)
-    validator = rustdantist.build((rustdantist.K_LIST, "list[Color]", False, None, node))
+    node = (rustdantist.K_PYFUNC, "Color", None, Color, shrink)
+    validator = rustdantist.build((rustdantist.K_LIST, "list[Color]", None, node))
     with pytest.raises(RuntimeError, match="changed size"):
         validator.validate(data)
 
@@ -455,26 +458,26 @@ def test_extra_keys_allowed_by_default() -> None:
     assert Address.from_dict({"city": "a", "zip": 1, "other": 2}).zip == 1
 
 
-class StrictAddress(Model, strict=True):
-    city: str
-    zip: int
-
-
 class StrictUser(Model, strict=True):
     age: int
     score: float
     tags: list[int]
+    meta: dict[str, int]
     nick: int | None
-    color: Color
-    address: StrictAddress
 
 
-STRICT_OK = {"age": 1, "score": 1.5, "tags": [1, 2], "nick": None, "color": "red", "address": {"city": "a", "zip": 1}}
+STRICT_OK = {"age": 1, "score": 1.5, "tags": [1, 2], "meta": {"a": 1}, "nick": None}
 
 
-def test_strict_accepts_exact_types_enum_and_nested_dict() -> None:
+def test_strict_accepts_exact_types() -> None:
     for got in both(StrictUser, STRICT_OK):
-        assert got == {**STRICT_OK, "color": Color.RED, "address": {"city": "a", "zip": 1}}
+        assert got == STRICT_OK
+
+
+def test_strict_returns_containers_as_is() -> None:
+    data = {**STRICT_OK, "tags": [1, 2], "meta": {"a": 1}}
+    got = StrictUser.from_dict(data)
+    assert got.tags is data["tags"] and got.meta is data["meta"]
 
 
 @pytest.mark.parametrize(
@@ -486,8 +489,8 @@ def test_strict_accepts_exact_types_enum_and_nested_dict() -> None:
         ({"score": 1}, StrictError),
         ({"tags": [1, "2"]}, StrictError),
         ({"tags": "[1]"}, StrictError),
-        ({"address": '{"city": "a", "zip": 1}'}, StrictError),
-        ({"address": {"city": "a", "zip": "1"}}, StrictError),
+        ({"meta": {"a": "1"}}, StrictError),
+        ({"meta": '{"a": 1}'}, StrictError),
         ({"nick": "5"}, UnparseableError),
     ],
 )
@@ -500,6 +503,45 @@ def test_strict_error_path() -> None:
     with pytest.raises(StrictError) as exc:
         StrictUser.from_dict({**STRICT_OK, "tags": [1, "2"]})
     assert str(exc.value) == "tags[1]: Strict mode: '2' is not int"
+
+
+class SpecialAddress(Address):
+    pass
+
+
+class StrictObjects(Model, strict=True):
+    color: Color
+    address: Address
+    when: date
+
+
+def test_strict_objects_need_instances() -> None:
+    address = addr(1)
+    got = StrictObjects.from_dict({"color": Color.RED, "address": address, "when": date(2020, 1, 1)})
+    assert got.color is Color.RED and got.address is address
+    for change in ({"color": "red"}, {"address": {"city": "a", "zip": 1}}, {"when": "2020-01-01"}):
+        with pytest.raises(StrictError):
+            StrictObjects.from_dict({"color": Color.RED, "address": address, "when": date(2020, 1, 1), **change})
+
+
+def test_strict_rejects_subclasses_by_default() -> None:
+    special = SpecialAddress.from_dict({"city": "a", "zip": 1})
+    with pytest.raises(StrictError):
+        StrictObjects.from_dict({"color": Color.RED, "address": special, "when": date(2020, 1, 1)})
+
+
+class StrictSubclasses(Model, strict=STRICT_SUBCLASSES):
+    address: Address
+    n: int
+    items: list[int]
+
+
+def test_strict_allows_subclasses() -> None:
+    special = SpecialAddress.from_dict({"city": "a", "zip": 1})
+    got = StrictSubclasses.from_dict({"address": special, "n": True, "items": [1, False]})
+    assert got.address is special and got.n is True and got.items == [1, False]
+    with pytest.raises(StrictError):
+        StrictSubclasses.from_dict({"address": special, "n": 1.0, "items": []})
 
 
 # ---------- strict on single nodes ----------
@@ -570,3 +612,136 @@ def test_strips_same_whitespace_as_python(ws: str) -> None:
 def test_other_characters_not_stripped(ch: str) -> None:
     with pytest.raises(InvalidValueError):
         addr(f"{ch}7")
+
+
+# ---------- a model schema takes only a dict ----------
+
+
+@pytest.mark.parametrize("data", ['{"city": "a", "zip": 1}', b'{"city": "a", "zip": 1}', [1], None])
+def test_model_root_needs_dict(data: Any) -> None:
+    with pytest.raises(UnparseableError):
+        Address.from_dict(data)
+
+
+def test_model_root_rejects_instance() -> None:
+    with pytest.raises(UnparseableError):
+        Address.from_dict(addr(1))
+
+
+@pytest.mark.parametrize("raw", ['"{\\"city\\": \\"a\\", \\"zip\\": 1}"', "[1]", "null"])
+def test_model_root_needs_json_object(raw: str) -> None:
+    with pytest.raises(UnparseableError):
+        resolve(Address).validate_json(raw)
+
+
+def test_model_root_accepts_dict_subclass() -> None:
+    from collections import OrderedDict
+
+    assert Address.from_dict(OrderedDict(city="a", zip="1")).zip == 1
+
+
+def test_model_field_still_accepts_json_text() -> None:
+    assert User.from_dict({**DATA, "address": '{"city": "a", "zip": "1"}'}).address.zip == 1
+
+
+# ---------- dump ----------
+
+
+def test_dump_full_model() -> None:
+    u = User.from_dict(DATA)
+    d = u.to_dict()
+    assert d["address"] == {"city": "Paris", "zip": 75001}
+    assert d["color"] is Color.RED
+    assert d["role"] == "user"
+    assert "count" not in d
+    assert User.from_dict(d).to_dict() == d
+
+
+def test_dump_uses_aliases() -> None:
+    assert Person.from_dict({"userName": "Bob", "age": 1}).to_dict() == {"userName": "Bob", "age": 1}
+
+
+def test_dump_copies_containers() -> None:
+    u = User.from_dict(DATA)
+    d = u.to_dict()
+    assert d["tags"] == u.tags and d["tags"] is not u.tags
+    assert d["meta"] == u.meta and d["meta"] is not u.meta
+
+
+def test_dump_nested_lists() -> None:
+    tree = Node.from_dict({"value": 1, "children": [{"value": 2, "children": [{"value": 3, "children": []}]}]})
+    assert tree.to_dict() == {"value": 1, "children": [{"value": 2, "children": [{"value": 3, "children": []}]}]}
+
+
+class Holder(Model):
+    items: list[Address]
+    by_name: dict[str, Address]
+    anything: Any
+
+
+def test_dump_models_in_containers_and_any() -> None:
+    h = Holder.from_dict({
+        "items": [{"city": "a", "zip": 1}],
+        "by_name": {"x": {"city": "b", "zip": 2}},
+        "anything": [addr(3), {"k": addr(4)}],
+    })
+    assert h.to_dict() == {
+        "items": [{"city": "a", "zip": 1}],
+        "by_name": {"x": {"city": "b", "zip": 2}},
+        "anything": [{"city": "a", "zip": 3}, {"k": {"city": "a", "zip": 4}}],
+    }
+
+
+class Tagged(Address):
+    tag: str
+
+
+class CustomDump(Address):
+    def to_dict(self) -> dict:
+        return {"custom": self.city}
+
+
+def test_dump_subclass_uses_its_own_fields() -> None:
+    tagged = Tagged.from_dict({"city": "a", "zip": 1, "tag": "t"})
+    u = User.from_dict({**DATA, "address": tagged})
+    assert u.to_dict()["address"] == {"city": "a", "zip": 1, "tag": "t"}
+
+
+def test_dump_calls_overridden_to_dict_of_nested_model() -> None:
+    custom_addr = CustomDump.from_dict({"city": "a", "zip": 1})
+    u = User.from_dict({**DATA, "address": custom_addr})
+    assert u.to_dict()["address"] == {"custom": "a"}
+    h = Holder.from_dict({"items": [custom_addr], "by_name": {}, "anything": custom_addr})
+    assert h.to_dict()["items"] == [{"custom": "a"}]
+    assert h.to_dict()["anything"] == {"custom": "a"}
+
+
+def test_dump_list_subclass_becomes_list() -> None:
+    class Items(list):
+        pass
+
+    h = Holder.from_dict({"items": [], "by_name": {}, "anything": Items([addr(1)])})
+    got = h.to_dict()["anything"]
+    assert type(got) is list and got == [{"city": "a", "zip": 1}]
+
+
+def test_dump_missing_attribute() -> None:
+    with pytest.raises(MissingFieldError, match="'age'"):
+        User("x").to_dict()
+
+
+def test_dump_reads_properties_and_slots() -> None:
+    assert WithProp.from_dict({"x": 2}).to_dict()["x"] == 20
+    assert Slotted.from_dict({"x": "1"}).to_dict() == {"x": 1}
+
+
+def test_dump_other_attribute_errors_propagate() -> None:
+    class Broken(Model):
+        @property
+        def x(self) -> int:
+            raise RuntimeError("boom")
+
+        x: int  # type: ignore[no-redef]
+
+    with pytest.raises(RuntimeError, match="boom"):
+        Broken.__new__(Broken).to_dict()

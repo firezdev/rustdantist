@@ -45,32 +45,43 @@ rustdantist does not read annotations itself. The caller (pydantist) builds a
 import rustdantist as rs
 
 # once per process
-rs.setup(UnparseableError, invalid_value, MissingFieldError, ExtraFieldError, json.loads, resolver)
+rs.setup(
+    UnparseableError, invalid_value, StrictError, MissingFieldError, ExtraFieldError,
+    json.loads, resolver, Model,
+)
 
 validator = rs.build((
-    rs.K_MODEL, "User", False, None,                 # kind, type name, strict, fallback
+    rs.K_MODEL, "User", None,                        # kind, type name, fallback
     User,
     (
         # (attribute name, key in the input, node, has_default, info for missing())
-        ("user_name", "userName", (rs.K_STR, "str", False, None), False, "userName"),
-        ("age", "age", (rs.K_INT, "int", False, None), False, "age"),
+        ("user_name", "userName", (rs.K_STR, "str", None), False, "userName"),
+        ("age", "age", (rs.K_INT, "int", None), False, "age"),
     ),
     True,                                            # forbid_extra
     False,                                           # use setattr instead of __dict__
+    False,                                           # the class overrides to_dict
 ))
 user = validator.validate({"userName": "Bob", "age": "42"})
 user = validator.validate_json(b'{"userName": "Bob", "age": "42"}')  # str or bytes
+data = validator.dump(user)                          # {"userName": "Bob", "age": 42}
 ```
 
 `validate_json` follows the same rules as `validate(json.loads(data))` and raises the
-same errors; invalid JSON raises `ValueError`.
+same errors; invalid JSON raises `ValueError`. A model validator takes only a `dict`
+(a JSON object for `validate_json`); anything else raises `unparseable`. Model fields
+also accept an instance or JSON text, see `K_MODEL` below.
 
-### Spec format (`SCHEMA_VERSION = 4`)
+`dump(obj)` reads every field with `getattr` and returns a dict keyed by the field keys.
+Lists and dicts are copied, models inside them (and in `Any` fields) become dicts,
+other values are kept as is. A nested model whose class overrides `to_dict` is dumped
+by calling its `to_dict()`. A field that is not set raises `missing`.
 
-Every node is a tuple `(kind, type_name, strict, fallback, *args)`:
+### Spec format (`SCHEMA_VERSION = 5`)
+
+Every node is a tuple `(kind, type_name, fallback, *args)`:
 
 - `type_name` is used in error messages;
-- `strict=True` turns off all conversions in the core: a value of another type goes to `fallback`;
 - `fallback` is an optional Python callable for values the core does not accept
   (e.g. an `Enum` member for a `str` field). It is never called when the core has a rule,
   so `"x"` for a lax `int` field still raises the `invalid` error.
@@ -79,21 +90,23 @@ Every node is a tuple `(kind, type_name, strict, fallback, *args)`:
 |---|---|---|
 | `K_ANY` | — | Value returned as is |
 | `K_STR`, `K_INT`, `K_FLOAT`, `K_BOOL`, `K_NONE` | — | Built-in scalar with lax coercion (see below) |
-| `K_LIST` | `item_spec` | `list[T]`; also accepts a JSON array string unless strict |
-| `K_DICT` | `key_spec, value_spec` | `dict[K, V]`; also accepts a JSON object string unless strict |
+| `K_LIST` | `item_spec` | `list[T]`; also accepts a JSON array string |
+| `K_DICT` | `key_spec, value_spec` | `dict[K, V]`; also accepts a JSON object string |
 | `K_UNION` | `(option_specs...), (exact_types...)` | Values whose type is in `exact_types` are returned as is, otherwise options are tried in order |
-| `K_MODEL` | `cls, fields, forbid_extra, use_setattr` | Creates `cls` without calling `__init__`; each field is `(name, key, node, has_default, info)`. Also accepts a JSON object as `str` or `bytes` unless strict |
+| `K_MODEL` | `cls, fields, forbid_extra, use_setattr, custom_dump` | Creates `cls` without calling `__init__`; each field is `(name, key, node, has_default, info)`. As a field, also accepts an instance of `cls` and a JSON object as `str` or `bytes` |
 | `K_MODELREF` | `cls` | Nested model; resolved lazily through `resolver(cls)`, so models may reference themselves |
 | `K_PYFUNC` | `cls_or_None, func` | Python converter: returns the value if `type(value) is cls`, otherwise calls `func(value)` |
+| `K_STRICT` | `cls, subclasses, items` | No conversions: the value's type must be `cls` (or its subclass if `subclasses`), otherwise `strict` is raised. `items` is `()`, `(item_spec,)` for `list` or `(key_spec, value_spec)` for `dict`; items are checked and the value is returned as is |
 
-### `setup(unparseable, invalid, missing, extra, loads, resolver)`
+### `setup(unparseable, invalid, strict, missing, extra, loads, resolver, model_base)`
 
-The first four arguments are factories returning the exception to raise:
+The first five arguments are factories returning the exception to raise:
 
 | Factory | Called when | Example |
 |---|---|---|
 | `unparseable(value, type_name)` | There is no conversion rule for the value's type | `[1]` → `int` |
 | `invalid(value, type_name)` | A rule exists, but the value is wrong | `"x"` → `int`, `1.5` → `int`, `"maybe"` → `bool` |
+| `strict(value, type_name)` | A `K_STRICT` node gets a value of another type | `"1"` or `True` → strict `int` |
 | `missing(info)` | A required field is absent from the input; `info` is the field's last spec item | `{}` for a model with `zip: int` |
 | `extra(keys)` | `forbid_extra` and the input has unknown keys (checked before any field) | `{"zip": 1, "x": 2}` |
 
@@ -104,6 +117,7 @@ and list indices to it; otherwise it is left as is.
 
 - `loads` — JSON parser used for JSON strings in `list` / `dict` fields.
 - `resolver(cls)` — returns the `Validator` of a nested model class.
+- `model_base` — base class of all models; `dump` turns its instances into dicts.
 
 ### Coercion rules
 

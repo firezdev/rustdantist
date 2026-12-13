@@ -79,8 +79,12 @@ class Alias:
 class StrictMark:
     """Annotated[int, STRICT] makes one node strict, like pydantist's field Config."""
 
+    def __init__(self, subclasses: bool = False):
+        self.subclasses = subclasses
+
 
 STRICT = StrictMark()
+STRICT_SUBCLASSES = StrictMark(subclasses=True)
 
 
 class MissingFieldError(_PathError, KeyError):
@@ -99,19 +103,16 @@ def _name(tp: Any) -> str:
     return tp.__name__ if isinstance(tp, type) else str(tp)
 
 
-def _fallback(tp: Any, strict: bool) -> Callable[[Any], Any]:
+def _fallback(tp: Any) -> Callable[[Any], Any]:
     if isinstance(tp, type) and issubclass(tp, Enum):
-        # Building an Enum from its value is allowed even in strict mode;
-        # a wrong value raises the Enum's own ValueError
+        # A wrong value raises the Enum's own ValueError
         return tp
-    return _custom_only(tp, strict)
+    return _custom_only(tp)
 
 
-def _custom_only(tp: Any, strict: bool) -> Callable[[Any], Any]:
-    # Fallback for built-in kinds: user converters, or a strict-mode error
+def _custom_only(tp: Any) -> Callable[[Any], Any]:
+    # Fallback for built-in kinds: user converters only
     def conv(v: Any) -> Any:
-        if strict:
-            raise StrictError(v, _name(tp))
         fn = custom.get((type(v), tp))
         if fn is None:
             raise UnparseableError(v, _name(tp))
@@ -120,27 +121,34 @@ def _custom_only(tp: Any, strict: bool) -> Callable[[Any], Any]:
     return conv
 
 
-def spec_of(tp: Any, strict: bool = False) -> tuple:
+def spec_of(tp: Any, strict: StrictMark | None = None) -> tuple:
+    """Node (kind, type_name, fallback, *args); strict follows pydantist: Union first, then a type check."""
     if get_origin(tp) is Annotated:
         tp, *meta = get_args(tp)
-        return spec_of(tp, strict or any(isinstance(m, StrictMark) for m in meta))
+        return spec_of(tp, next((m for m in meta if isinstance(m, StrictMark)), strict))
     if tp is Any:
-        return (rs.K_ANY, "Any", strict, None)
-    if tp in _SIMPLE:
-        return (_SIMPLE[tp], _name(tp), strict, _custom_only(tp, strict))
+        return (rs.K_ANY, "Any", None)
     origin, args = get_origin(tp), get_args(tp)
-    if tp is list or origin is list:
-        item = spec_of(args[0] if args else Any, strict)
-        return (rs.K_LIST, _name(tp), strict, _custom_only(tp, strict), item)
-    if tp is dict or origin is dict:
-        k, v = args if args else (Any, Any)
-        return (rs.K_DICT, _name(tp), strict, _custom_only(tp, strict), spec_of(k, strict), spec_of(v, strict))
     if origin is Union or origin is UnionType:
         exact = tuple(a for a in args if a in _SIMPLE)
-        return (rs.K_UNION, _name(tp), strict, None, tuple(spec_of(a, strict) for a in args), exact)
+        return (rs.K_UNION, _name(tp), None, tuple(spec_of(a, strict) for a in args), exact)
+    if strict is not None and isinstance(cls := origin or tp, type):
+        items: tuple = ()
+        if args and cls is list:
+            items = (spec_of(args[0], strict),)
+        elif args and cls is dict:
+            items = (spec_of(args[0], strict), spec_of(args[1], strict))
+        return (rs.K_STRICT, _name(tp), None, cls, strict.subclasses, items)
+    if tp in _SIMPLE:
+        return (_SIMPLE[tp], _name(tp), _custom_only(tp))
+    if tp is list or origin is list:
+        return (rs.K_LIST, _name(tp), _custom_only(tp), spec_of(args[0] if args else Any))
+    if tp is dict or origin is dict:
+        k, v = args if args else (Any, Any)
+        return (rs.K_DICT, _name(tp), _custom_only(tp), spec_of(k), spec_of(v))
     if isinstance(tp, type) and issubclass(tp, Model):
-        return (rs.K_MODELREF, tp.__name__, strict, _custom_only(tp, strict), tp)
-    return (rs.K_PYFUNC, _name(tp), strict, None, tp if isinstance(tp, type) else None, _fallback(tp, strict))
+        return (rs.K_MODELREF, tp.__name__, _custom_only(tp), tp)
+    return (rs.K_PYFUNC, _name(tp), None, tp if isinstance(tp, type) else None, _fallback(tp))
 
 
 def _needs_setattr(cls: type, names: tuple[str, ...]) -> bool:
@@ -168,12 +176,12 @@ def resolve(cls: type) -> rs.Validator:
         validator = rs.build((
             rs.K_MODEL,
             cls.__name__,
-            False,
             None,
             cls,
             tuple(specs),
             cls._forbid_extra,
             _needs_setattr(cls, names),
+            cls.to_dict is not Model.to_dict,
         ))
         type.__setattr__(cls, "_rs_validator", validator)
         # Later calls go straight to Rust, without a Python frame
@@ -186,15 +194,29 @@ def _lazy_from_dict(cls: type, data: dict) -> Any:
 
 
 class Model:
-    _strict: ClassVar[bool] = False
+    _strict: ClassVar[StrictMark | None] = None
     _forbid_extra: ClassVar[bool] = False
 
-    def __init_subclass__(cls, strict: bool = False, forbid_extra: bool = False, **kwargs: Any) -> None:
+    def __init_subclass__(
+        cls, strict: bool | StrictMark = False, forbid_extra: bool = False, **kwargs: Any
+    ) -> None:
         super().__init_subclass__(**kwargs)
-        cls._strict = strict
+        cls._strict = STRICT if strict is True else (strict or None)
         cls._forbid_extra = forbid_extra
         # Own entry per class, so a subclass never reuses its parent's validator
         cls.from_dict = classmethod(_lazy_from_dict)
 
+    def to_dict(self) -> dict:
+        return resolve(type(self)).dump(self)
 
-rs.setup(UnparseableError, InvalidValueError, MissingFieldError, ExtraFieldError, json.loads, resolve)
+
+rs.setup(
+    UnparseableError,
+    InvalidValueError,
+    StrictError,
+    MissingFieldError,
+    ExtraFieldError,
+    json.loads,
+    resolve,
+    Model,
+)
