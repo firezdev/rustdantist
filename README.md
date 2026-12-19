@@ -54,9 +54,10 @@ validator = rs.build((
     rs.K_MODEL, "User", None,                        # kind, type name, fallback
     User,
     (
-        # (attribute name, key in the input, node, has_default, info for missing())
-        ("user_name", "userName", (rs.K_STR, "str", None), False, "userName"),
-        ("age", "age", (rs.K_INT, "int", None), False, "age"),
+        # (attribute name, key in the input, node, has_default, factory, info for missing())
+        ("user_name", "userName", (rs.K_STR, "str", None), False, None, "userName"),
+        ("age", "age", (rs.K_INT, "int", None), False, None, "age"),
+        ("tags", "tags", (rs.K_LIST, "list", None, (rs.K_ANY, "Any", None)), False, list, "tags"),
     ),
     True,                                            # forbid_extra
     False,                                           # use setattr instead of __dict__
@@ -64,7 +65,7 @@ validator = rs.build((
 ))
 user = validator.validate({"userName": "Bob", "age": "42"})
 user = validator.validate_json(b'{"userName": "Bob", "age": "42"}')  # str or bytes
-data = validator.dump(user)                          # {"userName": "Bob", "age": 42}
+data = validator.dump(user)            # {"userName": "Bob", "age": 42, "tags": []}
 ```
 
 `validate_json` follows the same rules as `validate(json.loads(data))` and raises the
@@ -77,7 +78,7 @@ Lists and dicts are copied, models inside them (and in `Any` fields) become dict
 other values are kept as is. A nested model whose class overrides `to_dict` is dumped
 by calling its `to_dict()`. A field that is not set raises `missing`.
 
-### Spec format (`SCHEMA_VERSION = 5`)
+### Spec format (`SCHEMA_VERSION = 6`)
 
 Every node is a tuple `(kind, type_name, fallback, *args)`:
 
@@ -93,7 +94,7 @@ Every node is a tuple `(kind, type_name, fallback, *args)`:
 | `K_LIST` | `item_spec` | `list[T]`; also accepts a JSON array string |
 | `K_DICT` | `key_spec, value_spec` | `dict[K, V]`; also accepts a JSON object string |
 | `K_UNION` | `(option_specs...), (exact_types...)` | Values whose type is in `exact_types` are returned as is, otherwise options are tried in order |
-| `K_MODEL` | `cls, fields, forbid_extra, use_setattr, custom_dump` | Creates `cls` without calling `__init__`; each field is `(name, key, node, has_default, info)`. As a field, also accepts an instance of `cls` and a JSON object as `str` or `bytes` |
+| `K_MODEL` | `cls, fields, forbid_extra, use_setattr, custom_dump` | Creates `cls` without calling `__init__`; each field is `(name, key, node, has_default, factory, info)`. A field absent from the input gets `factory()` if it is set, keeps the class attribute if `has_default`, and raises `missing` otherwise. As a field, also accepts an instance of `cls` and a JSON object as `str` or `bytes` |
 | `K_MODELREF` | `cls` | Nested model; resolved lazily through `resolver(cls)`, so models may reference themselves |
 | `K_PYFUNC` | `cls_or_None, func` | Python converter: returns the value if `type(value) is cls`, otherwise calls `func(value)` |
 | `K_STRICT` | `cls, subclasses, items` | No conversions: the value's type must be `cls` (or its subclass if `subclasses`), otherwise `strict` is raised. `items` is `()`, `(item_spec,)` for `list` or `(key_spec, value_spec)` for `dict`; items are checked and the value is returned as is |

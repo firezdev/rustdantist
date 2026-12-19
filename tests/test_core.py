@@ -13,6 +13,7 @@ import rustdantist
 from schema import (
     Alias,
     ExtraFieldError,
+    Factory,
     InvalidValueError,
     STRICT,
     STRICT_SUBCLASSES,
@@ -109,7 +110,7 @@ def addr(zip_value: Any) -> Address:
 
 
 def test_module_constants() -> None:
-    assert rustdantist.SCHEMA_VERSION == 5
+    assert rustdantist.SCHEMA_VERSION == 6
     assert rustdantist.K_STRICT == 12
 
 
@@ -745,3 +746,61 @@ def test_dump_other_attribute_errors_propagate() -> None:
 
     with pytest.raises(RuntimeError, match="boom"):
         Broken.__new__(Broken).to_dict()
+
+
+# ---------- factories for absent fields ----------
+
+
+class WithFactories(Model):
+    tags: list[str] = []
+    meta: dict[str, list[int]] = {"a": []}
+    ids: Annotated[list[int], Factory(lambda: [0])]
+    role: str = "user"
+
+
+def test_factory_values_for_absent_fields() -> None:
+    for call, arg in ((WithFactories.from_dict, {}), (resolve(WithFactories).validate_json, "{}")):
+        got = call(arg)
+        assert (got.tags, got.meta, got.ids) == ([], {"a": []}, [0])
+        # Immutable defaults still come from the class
+        assert "role" not in vars(got)
+
+
+def test_factory_gives_each_instance_its_own_copy() -> None:
+    a, b = WithFactories.from_dict({}), WithFactories.from_dict({})
+    a.tags.append("x")
+    a.meta["a"].append(1)
+    a.ids.append(1)
+    assert (b.tags, b.meta, b.ids) == ([], {"a": []}, [0])
+    assert WithFactories.tags == [] and WithFactories.meta == {"a": []}
+
+
+def test_given_value_skips_factory() -> None:
+    got = WithFactories.from_dict({"tags": ["a"], "ids": ["5"]})
+    assert (got.tags, got.ids) == (["a"], [5])
+
+
+def _broken_factory() -> list:
+    raise ValueError("boom")
+
+
+class BrokenFactory(Model):
+    x: Annotated[list[int], Factory(_broken_factory)]
+
+
+def test_factory_error_propagates() -> None:
+    with pytest.raises(ValueError, match="boom"):
+        BrokenFactory.from_dict({})
+
+
+def test_factory_with_setattr_model() -> None:
+    class Logged(Model):
+        x: list[int] = []
+        log: ClassVar[list] = []
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            self.log.append(name)
+            super().__setattr__(name, value)
+
+    assert Logged.from_dict({}).x == []
+    assert Logged.log == ["x"]

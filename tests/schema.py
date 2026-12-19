@@ -6,6 +6,8 @@ turn them into a spec and let the Rust core do the validation.
 
 import json
 import sys
+from copy import deepcopy
+from functools import partial
 from enum import Enum
 from types import NoneType, UnionType
 from typing import Annotated, Any, Callable, ClassVar, Union, get_args, get_origin, get_type_hints
@@ -74,6 +76,13 @@ class ExtraFieldError(_PathError, KeyError):
 class Alias:
     def __init__(self, key: str):
         self.key = key
+
+
+class Factory:
+    """Annotated[list[int], Factory(list)]: a value for an absent field, like pydantist's default_factory."""
+
+    def __init__(self, fn: Callable[[], Any]):
+        self.fn = fn
 
 
 class StrictMark:
@@ -166,12 +175,18 @@ def resolve(cls: type) -> rs.Validator:
         for name, tp in get_type_hints(cls, include_extras=True).items():
             if tp is ClassVar or get_origin(tp) is ClassVar:
                 continue
-            key = name
+            key, factory = name, None
             if get_origin(tp) is Annotated:
-                key = next((m.key for m in get_args(tp)[1:] if isinstance(m, Alias)), name)
+                meta = get_args(tp)[1:]
+                key = next((m.key for m in meta if isinstance(m, Alias)), name)
+                factory = next((m.fn for m in meta if isinstance(m, Factory)), None)
+            has_default = hasattr(cls, name)
+            if factory is None and has_default and type(default := getattr(cls, name)).__hash__ is None:
+                # A mutable class default is copied for each instance, like pydantist does
+                factory, has_default = partial(deepcopy, default), False
             node = spec_of(tp, cls._strict)
-            # (name, key, node, has_default, info for the missing() factory)
-            specs.append((sys.intern(name), key, node, hasattr(cls, name), key))
+            # (name, key, node, has_default, factory, info for the missing() factory)
+            specs.append((sys.intern(name), key, node, has_default, factory, key))
         names = tuple(f[0] for f in specs)
         validator = rs.build((
             rs.K_MODEL,

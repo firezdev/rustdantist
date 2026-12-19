@@ -11,7 +11,7 @@ use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
 
 /// Bump on any incompatible change of the spec format or of `setup()`
-const SCHEMA_VERSION: u32 = 5;
+const SCHEMA_VERSION: u32 = 6;
 
 const K_ANY: u8 = 0;
 const K_STR: u8 = 1;
@@ -67,6 +67,8 @@ struct Field {
     rkey: String,
     node: Node,
     has_default: bool,
+    /// Called for a value when the field is absent, e.g. a fresh list for each instance
+    factory: Option<Py<PyAny>>,
     /// Passed to the missing() factory
     info: Py<PyAny>,
 }
@@ -511,6 +513,20 @@ fn set_field<'py>(obj: &Bound<'py, PyAny>, values: &Option<Bound<'py, PyDict>>, 
     }
 }
 
+/// A field missing from the input: a value from its factory, the class default, or an error
+fn absent_field<'py>(py: Python<'py>, f: &Field, obj: &Bound<'py, PyAny>, values: &Option<Bound<'py, PyDict>>) -> PyResult<()> {
+    let name = f.name.bind(py);
+    if let Some(factory) = &f.factory {
+        let value = factory.bind(py).call0().map_err(|e| add_path(py, e, name.as_any()))?;
+        return set_field(obj, values, name, value);
+    }
+    if f.has_default {
+        // Read from the class attribute, like an instance created by __init__
+        return Ok(());
+    }
+    Err(missing_error(py, &f.info))
+}
+
 fn is_instance_of(v: &Bound<'_, PyAny>, cls: &Py<PyType>) -> bool {
     unsafe { ffi::PyObject_TypeCheck(v.as_ptr(), cls.as_ptr() as *mut ffi::PyTypeObject) != 0 }
 }
@@ -581,12 +597,11 @@ fn dict_model<'py>(py: Python<'py>, m: &ModelSpec<'_>, data: &Bound<'py, PyDict>
     }
     let (obj, values) = new_instance(py, m.cls, m.use_setattr)?;
     for f in m.fields {
-        let x = match data.get_item(f.key.bind(py))? {
-            Some(x) => x,
-            None if f.has_default => continue,
-            None => return Err(missing_error(py, &f.info)),
-        };
         let name = f.name.bind(py);
+        let Some(x) = data.get_item(f.key.bind(py))? else {
+            absent_field(py, f, &obj, &values)?;
+            continue;
+        };
         let y = validate(py, &f.node, &x).map_err(|e| add_path(py, e, name.as_any()))?;
         set_field(&obj, &values, name, y)?;
     }
@@ -869,10 +884,8 @@ fn json_model<'py>(py: Python<'py>, m: &ModelSpec<'_>, j: &JsonValue<'_>) -> Con
     for (f, x) in m.fields.iter().zip(found) {
         let name = f.name.bind(py);
         let Some(x) = x else {
-            if f.has_default {
-                continue;
-            }
-            return Err(missing_error(py, &f.info));
+            absent_field(py, f, &obj, &values)?;
+            continue;
         };
         let y = validate_json(py, &f.node, x).map_err(|e| add_path(py, e, name.as_any()))?;
         set_field(&obj, &values, name, y)?;
@@ -1006,7 +1019,7 @@ fn build_node(spec: &Bound<'_, PyAny>) -> PyResult<Node> {
         }
         K_MODEL => {
             let cls = arg(0)?.cast_into::<PyType>()?.unbind();
-            // Each field is (name, key, node, has_default, info)
+            // Each field is (name, key, node, has_default, factory, info)
             let specs = arg(1)?;
             let specs = specs.cast::<PyTuple>()?;
             let mut fields = Vec::with_capacity(specs.len());
@@ -1022,7 +1035,8 @@ fn build_node(spec: &Bound<'_, PyAny>) -> PyResult<Node> {
                     rkey,
                     node: build_node(&f.get_item(2)?)?,
                     has_default: f.get_item(3)?.is_truthy()?,
-                    info: f.get_item(4)?.unbind(),
+                    factory: optional_obj(f.get_item(4)?),
+                    info: f.get_item(5)?.unbind(),
                 });
             }
             Kind::Model {
