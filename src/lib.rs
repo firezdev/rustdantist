@@ -8,10 +8,10 @@ use pyo3::ffi;
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyInt, PyList, PyString, PyTuple, PyType};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PySet, PyString, PyTuple, PyType};
 
 /// Bump on any incompatible change of the spec format or of `setup()`
-const SCHEMA_VERSION: u32 = 6;
+const SCHEMA_VERSION: u32 = 7;
 
 const K_ANY: u8 = 0;
 const K_STR: u8 = 1;
@@ -26,6 +26,8 @@ const K_PYFUNC: u8 = 9;
 const K_NONE: u8 = 10;
 const K_MODELREF: u8 = 11;
 const K_STRICT: u8 = 12;
+const K_TUPLE: u8 = 13;
+const K_SET: u8 = 14;
 
 /// Models with more fields map JSON keys through a hash map instead of a linear scan
 const LINEAR_FIELD_LOOKUP_MAX: usize = 16;
@@ -94,8 +96,23 @@ enum Kind {
     },
     ModelRef { cls: Py<PyAny>, resolved: PyOnceLock<Py<Validator>> },
     PyFunc { cls: Option<Py<PyAny>>, func: Py<PyAny> },
-    /// No conversions: the value must be `cls` (or its subclass); list and dict items are checked too
-    Strict { cls: Py<PyType>, subclasses: bool, items: Vec<Node> },
+    /// tuple[X, ...] (one item node) or tuple[X, Y] (a node per position)
+    Tuple { items: Vec<Node>, variadic: bool },
+    /// set[X] or frozenset[X]
+    Set { item: Box<Node>, frozen: bool },
+    /// No conversions: the value must be `cls` (or its subclass); container items are checked too
+    Strict { cls: Py<PyType>, subclasses: bool, items: StrictItems },
+}
+
+/// Items a strict node checks, by the container type
+enum StrictItems {
+    None,
+    /// list, set, frozenset and tuple[X, ...]: every item
+    Each(Box<Node>),
+    /// tuple[X, Y]: a node per position, and the length must match
+    Fixed(Vec<Node>),
+    /// dict: keys and values
+    Dict(Box<Node>, Box<Node>),
 }
 
 /// Outcome of a conversion attempt
@@ -468,6 +485,62 @@ fn conv_dict<'py>(py: Python<'py>, key: &Node, item: &Node, v: &Bound<'py, PyAny
     Ok(Value(out.into_any()))
 }
 
+/// Validates items into a new tuple; a fixed tuple needs one item per node
+fn tuple_from<'py>(py: Python<'py>, items: &[Node], variadic: bool, src: &[Bound<'py, PyAny>]) -> Conv<'py> {
+    if !variadic && src.len() != items.len() {
+        return Ok(Invalid);
+    }
+    let mut out = Vec::with_capacity(src.len());
+    for (i, x) in src.iter().enumerate() {
+        let node = if variadic { &items[0] } else { &items[i] };
+        out.push(validate(py, node, x).map_err(|e| index_path(py, e, i))?);
+    }
+    Ok(Value(PyTuple::new(py, out)?.into_any()))
+}
+
+fn conv_tuple<'py>(py: Python<'py>, items: &[Node], variadic: bool, v: &Bound<'py, PyAny>) -> Conv<'py> {
+    // Same sources as the Python rules: list and tuple
+    let src: Vec<Bound<'py, PyAny>> = if let Ok(t) = v.cast_exact::<PyTuple>() {
+        if variadic && matches!(items[0].kind, Kind::Any) {
+            return Ok(Value(v.clone()));
+        }
+        t.iter().collect()
+    } else if let Ok(l) = v.cast_exact::<PyList>() {
+        l.iter().collect()
+    } else {
+        return Ok(NoRule);
+    };
+    tuple_from(py, items, variadic, &src)
+}
+
+fn set_from<'py>(py: Python<'py>, item: &Node, frozen: bool, src: Vec<Bound<'py, PyAny>>, with_path: bool) -> Conv<'py> {
+    let mut out = Vec::with_capacity(src.len());
+    for (i, x) in src.iter().enumerate() {
+        let y = validate(py, item, x).map_err(|e| if with_path { index_path(py, e, i) } else { e })?;
+        out.push(y);
+    }
+    // An unhashable item raises TypeError here, like set() in the Python rules
+    Ok(Value(if frozen { PyFrozenSet::new(py, out)?.into_any() } else { PySet::new(py, out)?.into_any() }))
+}
+
+fn conv_set<'py>(py: Python<'py>, item: &Node, frozen: bool, v: &Bound<'py, PyAny>) -> Conv<'py> {
+    let exact = if frozen { v.is_exact_instance_of::<PyFrozenSet>() } else { v.is_exact_instance_of::<PySet>() };
+    if exact && matches!(item.kind, Kind::Any) {
+        return Ok(Value(v.clone()));
+    }
+    // Same sources as the Python rules: list, tuple, set and frozenset; an index is a path only in ordered ones
+    let (src, ordered): (Vec<Bound<'py, PyAny>>, bool) = if let Ok(l) = v.cast_exact::<PyList>() {
+        (l.iter().collect(), true)
+    } else if let Ok(t) = v.cast_exact::<PyTuple>() {
+        (t.iter().collect(), true)
+    } else if v.is_exact_instance_of::<PySet>() || v.is_exact_instance_of::<PyFrozenSet>() {
+        (v.try_iter()?.collect::<PyResult<_>>()?, false)
+    } else {
+        return Ok(NoRule);
+    };
+    set_from(py, item, frozen, src, ordered)
+}
+
 fn conv_union<'py>(py: Python<'py>, exact: &[Py<PyAny>], options: &[Node], v: &Bound<'py, PyAny>) -> Conv<'py> {
     // Exact type first, so "5" stays a str for int | str
     let tp = v.get_type().as_ptr();
@@ -617,8 +690,8 @@ fn resolve_ref<'a>(py: Python<'_>, cls: &Py<PyAny>, resolved: &'a PyOnceLock<Py<
 
 // ---------- dispatcher for Python objects ----------
 
-/// Strict mode: no conversions, only a type check of the value and of list/dict items
-fn conv_strict<'py>(py: Python<'py>, cls: &Py<PyType>, subclasses: bool, items: &[Node], v: &Bound<'py, PyAny>) -> Conv<'py> {
+/// Strict mode: no conversions, only a type check of the value and of container items
+fn conv_strict<'py>(py: Python<'py>, cls: &Py<PyType>, subclasses: bool, items: &StrictItems, v: &Bound<'py, PyAny>) -> Conv<'py> {
     let tp = v.get_type();
     let ok = tp.as_ptr() == cls.as_ptr() || (subclasses && tp.is_subclass(cls.bind(py))?);
     if !ok {
@@ -626,12 +699,24 @@ fn conv_strict<'py>(py: Python<'py>, cls: &Py<PyType>, subclasses: bool, items: 
     }
     // Items are only checked: the value is returned as is, like pydantist's strict mode
     match items {
-        [item] => {
-            for (i, x) in v.cast::<PyList>()?.iter().enumerate() {
-                validate(py, item, &x).map_err(|e| index_path(py, e, i))?;
+        StrictItems::None => {}
+        StrictItems::Each(item) => {
+            // An index is a path only in ordered containers
+            let ordered = v.cast::<PyList>().is_ok() || v.cast::<PyTuple>().is_ok();
+            for (i, x) in v.try_iter()?.enumerate() {
+                validate(py, item, &x?).map_err(|e| if ordered { index_path(py, e, i) } else { e })?;
             }
         }
-        [key, item] => {
+        StrictItems::Fixed(nodes) => {
+            let t = v.cast::<PyTuple>()?;
+            if t.len() != nodes.len() {
+                return Ok(WrongType);
+            }
+            for (i, (x, node)) in t.iter().zip(nodes).enumerate() {
+                validate(py, node, &x).map_err(|e| index_path(py, e, i))?;
+            }
+        }
+        StrictItems::Dict(key, item) => {
             let (mut pos, mut kp, mut vp): (ffi::Py_ssize_t, *mut ffi::PyObject, *mut ffi::PyObject) =
                 (0, ptr::null_mut(), ptr::null_mut());
             let dict = v.cast::<PyDict>()?;
@@ -642,7 +727,6 @@ fn conv_strict<'py>(py: Python<'py>, cls: &Py<PyType>, subclasses: bool, items: 
                 validate(py, item, &x).map_err(|e| add_path(py, e, &k))?;
             }
         }
-        _ => {}
     }
     Ok(Value(v.clone()))
 }
@@ -683,6 +767,8 @@ fn validate_res<'py>(py: Python<'py>, node: &Node, v: &Bound<'py, PyAny>) -> Con
         }
         Kind::List(item) => conv_list(py, item, v)?,
         Kind::Dict(key, item) => conv_dict(py, key, item, v)?,
+        Kind::Tuple { items, variadic } => conv_tuple(py, items, *variadic, v)?,
+        Kind::Set { item, frozen } => conv_set(py, item, *frozen, v)?,
         Kind::Union { exact, options, .. } => conv_union(py, exact, options, v)?,
         Kind::Model { .. } => conv_model(py, &model_spec(node)?, v)?,
         Kind::ModelRef { cls, resolved } => {
@@ -825,6 +911,28 @@ fn json_dict<'py>(py: Python<'py>, key: &Node, item: &Node, j: &JsonValue<'_>) -
     Ok(Value(out.into_any()))
 }
 
+fn json_tuple<'py>(py: Python<'py>, items: &[Node], variadic: bool, j: &JsonValue<'_>) -> Conv<'py> {
+    let JsonValue::Array(a) = j else { return Ok(NoRule) };
+    if !variadic && a.len() != items.len() {
+        return Ok(Invalid);
+    }
+    let mut out = Vec::with_capacity(a.len());
+    for (i, x) in a.iter().enumerate() {
+        let node = if variadic { &items[0] } else { &items[i] };
+        out.push(validate_json(py, node, x).map_err(|e| index_path(py, e, i))?);
+    }
+    Ok(Value(PyTuple::new(py, out)?.into_any()))
+}
+
+fn json_set<'py>(py: Python<'py>, item: &Node, frozen: bool, j: &JsonValue<'_>) -> Conv<'py> {
+    let JsonValue::Array(a) = j else { return Ok(NoRule) };
+    let mut out = Vec::with_capacity(a.len());
+    for (i, x) in a.iter().enumerate() {
+        out.push(validate_json(py, item, x).map_err(|e| index_path(py, e, i))?);
+    }
+    Ok(Value(if frozen { PyFrozenSet::new(py, out)?.into_any() } else { PySet::new(py, out)?.into_any() }))
+}
+
 fn json_union<'py>(py: Python<'py>, exact_json: u8, options: &[Node], j: &JsonValue<'_>) -> Conv<'py> {
     if exact_json & json_kind(j) != 0 {
         return json_to_py(py, j).map(Value);
@@ -941,6 +1049,8 @@ fn validate_json_res<'py>(py: Python<'py>, node: &Node, j: &JsonValue<'_>) -> Co
         },
         Kind::List(item) => json_list(py, item, j)?,
         Kind::Dict(key, item) => json_dict(py, key, item, j)?,
+        Kind::Tuple { items, variadic } => json_tuple(py, items, *variadic, j)?,
+        Kind::Set { item, frozen } => json_set(py, item, *frozen, j)?,
         Kind::Union { exact_json, options, .. } => json_union(py, *exact_json, options, j)?,
         Kind::Model { .. } => json_model(py, &model_spec(node)?, j)?,
         Kind::ModelRef { cls, resolved } => {
@@ -1050,20 +1160,37 @@ fn build_node(spec: &Bound<'_, PyAny>) -> PyResult<Node> {
         }
         K_MODELREF => Kind::ModelRef { cls: arg(0)?.unbind(), resolved: PyOnceLock::new() },
         K_PYFUNC => Kind::PyFunc { cls: optional_obj(arg(0)?), func: arg(1)?.unbind() },
-        // (cls, subclasses, items): items are () or (item,) for list, (key, value) for dict
+        // (items, variadic): one item node for tuple[X, ...], a node per position otherwise
+        K_TUPLE => {
+            let items = build_nodes(&arg(0)?)?;
+            let variadic = arg(1)?.is_truthy()?;
+            if variadic && items.len() != 1 {
+                return Err(PyTypeError::new_err("a variadic tuple needs exactly one item node"));
+            }
+            Kind::Tuple { items, variadic }
+        }
+        // (item, frozen)
+        K_SET => Kind::Set { item: Box::new(build_node(&arg(0)?)?), frozen: arg(1)?.is_truthy()? },
+        // (cls, subclasses, items, variadic): items are () or (item,) for list, set, frozenset and
+        // tuple[X, ...], (key, value) for dict, a node per position for a tuple with variadic false
         K_STRICT => {
             let cls = arg(0)?.cast_into::<PyType>()?;
             let items = build_nodes(&arg(2)?)?;
-            let expected = if cls.is(py.get_type::<PyList>()) {
-                1
-            } else if cls.is(py.get_type::<PyDict>()) {
-                2
+            let variadic = arg(3)?.is_truthy()?;
+            let is = |t: Bound<'_, PyType>| cls.is(t);
+            let (is_tuple, is_dict) = (is(py.get_type::<PyTuple>()), is(py.get_type::<PyDict>()));
+            let each = is_tuple || is(py.get_type::<PyList>()) || is(py.get_type::<PySet>()) || is(py.get_type::<PyFrozenSet>());
+            let items = if is_tuple && !variadic {
+                StrictItems::Fixed(items)
             } else {
-                0
+                let mut it = items.into_iter();
+                match (it.next(), it.next(), it.next()) {
+                    (None, _, _) => StrictItems::None,
+                    (Some(item), None, _) if each => StrictItems::Each(Box::new(item)),
+                    (Some(key), Some(value), None) if is_dict => StrictItems::Dict(Box::new(key), Box::new(value)),
+                    _ => return Err(PyTypeError::new_err("strict items must match the container type")),
+                }
             };
-            if !items.is_empty() && items.len() != expected {
-                return Err(PyTypeError::new_err("strict items must match list or dict"));
-            }
             Kind::Strict { cls: cls.unbind(), subclasses: arg(1)?.is_truthy()?, items }
         }
         _ => return Err(PyTypeError::new_err(format!("unknown node kind: {kind_id}"))),
@@ -1086,7 +1213,7 @@ fn dump_model<'py>(py: Python<'py>, m: &ModelSpec<'_>, obj: &Bound<'py, PyAny>) 
     Ok(out)
 }
 
-/// Copies lists and dicts and turns models into dicts; `hint` is the node the value was validated with
+/// Copies containers and turns models into dicts; `hint` is the node the value was validated with
 fn dump_value<'py>(py: Python<'py>, hint: Option<&Node>, v: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
     let x = v.as_ptr();
     let scalar = unsafe {
@@ -1106,7 +1233,7 @@ fn dump_value<'py>(py: Python<'py>, hint: Option<&Node>, v: &Bound<'py, PyAny>) 
     if let Ok(list) = v.cast::<PyList>() {
         let item = hint.and_then(|n| match &n.kind {
             Kind::List(item) => Some(&**item),
-            Kind::Strict { items, .. } if items.len() == 1 => Some(&items[0]),
+            Kind::Strict { items: StrictItems::Each(item), .. } => Some(&**item),
             _ => None,
         });
         let out = PyList::empty(py);
@@ -1118,7 +1245,7 @@ fn dump_value<'py>(py: Python<'py>, hint: Option<&Node>, v: &Bound<'py, PyAny>) 
     if let Ok(dict) = v.cast::<PyDict>() {
         let item = hint.and_then(|n| match &n.kind {
             Kind::Dict(_, item) => Some(&**item),
-            Kind::Strict { items, .. } if items.len() == 2 => Some(&items[1]),
+            Kind::Strict { items: StrictItems::Dict(_, item), .. } => Some(&**item),
             _ => None,
         });
         let out = PyDict::new(py);
@@ -1130,6 +1257,36 @@ fn dump_value<'py>(py: Python<'py>, hint: Option<&Node>, v: &Bound<'py, PyAny>) 
             out.set_item(k, dump_value(py, item, &x)?)?;
         }
         return Ok(out.into_any());
+    }
+    if let Ok(tuple) = v.cast::<PyTuple>() {
+        // A node for each position: the same one for tuple[X, ...], none if the length differs
+        let node_at = |i: usize| -> Option<&Node> {
+            match &hint?.kind {
+                Kind::Tuple { items, variadic: true } => items.first(),
+                Kind::Tuple { items, variadic: false } if items.len() == tuple.len() => items.get(i),
+                Kind::Strict { items: StrictItems::Each(item), .. } => Some(&**item),
+                Kind::Strict { items: StrictItems::Fixed(nodes), .. } if nodes.len() == tuple.len() => nodes.get(i),
+                _ => None,
+            }
+        };
+        let mut out = Vec::with_capacity(tuple.len());
+        for (i, x) in tuple.iter().enumerate() {
+            out.push(dump_value(py, node_at(i), &x)?);
+        }
+        return Ok(PyTuple::new(py, out)?.into_any());
+    }
+    if v.cast::<PySet>().is_ok() || v.cast::<PyFrozenSet>().is_ok() {
+        let item = hint.and_then(|n| match &n.kind {
+            Kind::Set { item, .. } => Some(&**item),
+            Kind::Strict { items: StrictItems::Each(item), .. } => Some(&**item),
+            _ => None,
+        });
+        let out = PyList::empty(py);
+        for x in v.try_iter()? {
+            out.append(dump_value(py, item, &x?)?)?;
+        }
+        // Built by the value's own type, like type(value)(...) in pydantist
+        return v.get_type().call1((out,));
     }
     Ok(v.clone())
 }
@@ -1259,6 +1416,8 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         ("K_NONE", K_NONE),
         ("K_MODELREF", K_MODELREF),
         ("K_STRICT", K_STRICT),
+        ("K_TUPLE", K_TUPLE),
+        ("K_SET", K_SET),
     ] {
         m.add(name, value)?;
     }

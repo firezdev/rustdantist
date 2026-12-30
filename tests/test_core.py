@@ -110,8 +110,9 @@ def addr(zip_value: Any) -> Address:
 
 
 def test_module_constants() -> None:
-    assert rustdantist.SCHEMA_VERSION == 6
+    assert rustdantist.SCHEMA_VERSION == 7
     assert rustdantist.K_STRICT == 12
+    assert (rustdantist.K_TUPLE, rustdantist.K_SET) == (13, 14)
 
 
 def test_setup_only_once() -> None:
@@ -590,6 +591,151 @@ def test_strict_items_long_list() -> None:
     assert PartlyStrict.from_dict({**PARTLY_OK, "items": items}).items == items
     with pytest.raises(StrictError, match=r"items\[999\]"):
         PartlyStrict.from_dict({**PARTLY_OK, "items": [*items[:-1], "999"]})
+
+
+# ---------- tuple, set and frozenset ----------
+
+
+class Seqs(Model):
+    var: tuple[int, ...] = ()
+    fixed: tuple[int, str] = (0, "")
+    bare: tuple = ()
+    empty: tuple[()] = ()
+    nums: set[int] = frozenset()  # type: ignore[assignment]
+    frozen: frozenset[float] = frozenset()
+    any_set: set = frozenset()  # type: ignore[assignment]
+    pairs: set[tuple[int, int]] = frozenset()  # type: ignore[assignment]
+    points: tuple[Address, ...] = ()
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        ({"var": ["1", 2, 3.0]}, {"var": (1, 2, 3)}),
+        ({"fixed": ["1", 2]}, {"fixed": (1, "2")}),
+        ({"bare": [1, "a"]}, {"bare": (1, "a")}),
+        ({"empty": []}, {"empty": ()}),
+        ({"nums": ["1", 1, 2]}, {"nums": {1, 2}}),
+        ({"frozen": [1, "2.5"]}, {"frozen": frozenset({1.0, 2.5})}),
+        ({"any_set": [1, "a", 1]}, {"any_set": {1, "a"}}),
+        ({"pairs": [["1", 2], [1, "2"], [3, 4]]}, {"pairs": {(1, 2), (3, 4)}}),
+    ],
+)
+def test_tuple_and_set_from_lists(data: dict, expected: dict) -> None:
+    for got in both(Seqs, data):
+        assert got == expected
+        for k, v in expected.items():
+            assert type(getattr(Seqs.from_dict(data), k)) is type(v)
+
+
+def test_tuple_and_set_from_python_containers() -> None:
+    got = Seqs.from_dict({
+        "var": (1, "2"), "fixed": ("1", 2), "nums": frozenset({"1"}), "frozen": {1}, "pairs": ((1, 2),),
+    })
+    assert (got.var, got.fixed, got.nums, got.frozen, got.pairs) == ((1, 2), (1, "2"), {1}, frozenset({1.0}), {(1, 2)})
+    assert (type(got.nums), type(got.frozen)) == (set, frozenset)
+
+
+def test_tuple_and_set_without_item_type_keep_the_value() -> None:
+    bare, any_set = (1, "a"), {1, "a"}
+    got = Seqs.from_dict({"bare": bare, "any_set": any_set})
+    assert got.bare is bare and got.any_set is any_set
+
+
+def test_tuple_items_and_models() -> None:
+    v = resolve(Seqs)
+    data = {"points": [{"city": "a", "zip": "1"}]}
+    for got in (v.validate(data), v.validate_json(json.dumps(data))):
+        assert [type(p) for p in got.points] == [Address]
+        assert got.points[0].zip == 1
+
+
+@pytest.mark.parametrize(
+    ("data", "error", "message"),
+    [
+        ({"fixed": [1]}, InvalidValueError, "fixed: Invalid tuple[int, str] value: [1]"),
+        ({"fixed": [1, "a", 3]}, InvalidValueError, "fixed: Invalid tuple[int, str] value: [1, 'a', 3]"),
+        ({"empty": [1]}, InvalidValueError, "empty: Invalid tuple[()] value: [1]"),
+        ({"var": [1, "x"]}, InvalidValueError, "var[1]: Invalid int value: 'x'"),
+        ({"var": "[1]"}, UnparseableError, "var: Unable to parse '[1]' as tuple[int, ...]"),
+        ({"nums": [1, "x"]}, InvalidValueError, "nums[1]: Invalid int value: 'x'"),
+        ({"nums": {"a": 1}}, UnparseableError, "nums: Unable to parse {'a': 1} as set[int]"),
+    ],
+)
+def test_tuple_and_set_errors(data: dict, error: type, message: str) -> None:
+    for got in both(Seqs, data):
+        assert got == (error, message)
+
+
+def test_set_item_error_from_a_set_has_no_index() -> None:
+    with pytest.raises(InvalidValueError) as exc:
+        Seqs.from_dict({"nums": {"x"}})
+    assert str(exc.value) == "nums: Invalid int value: 'x'"
+
+
+def test_unhashable_set_items_raise_type_error() -> None:
+    for got in both(Seqs, {"any_set": [[1]]}):
+        assert isinstance(got, tuple) and got[0] is TypeError
+
+
+class StrictSeqs(Model, strict=True):
+    var: tuple[int, ...] = ()
+    fixed: tuple[int, str] = (0, "")
+    nums: set[int] = frozenset()  # type: ignore[assignment]
+    frozen: frozenset[int] = frozenset()
+
+
+def test_strict_tuple_and_set_accept_exact_values() -> None:
+    data = {"var": (1, 2), "fixed": (1, "a"), "nums": {1}, "frozen": frozenset({1})}
+    got = StrictSeqs.from_dict(data)
+    assert all(getattr(got, k) is v for k, v in data.items())
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"var": (1, "2")}, "var[1]: Strict mode: '2' is not int"),
+        ({"var": [1]}, "var: Strict mode: [1] is not tuple[int, ...]"),
+        ({"fixed": (1, 2)}, "fixed[1]: Strict mode: 2 is not str"),
+        ({"fixed": (1, "a", 3)}, "fixed: Strict mode: (1, 'a', 3) is not tuple[int, str]"),
+        ({"fixed": (1,)}, "fixed: Strict mode: (1,) is not tuple[int, str]"),
+        ({"nums": {"1"}}, "nums: Strict mode: '1' is not int"),
+        ({"nums": frozenset({1})}, "nums: Strict mode: frozenset({1}) is not set[int]"),
+        ({"frozen": frozenset({True})}, "frozen: Strict mode: True is not int"),
+    ],
+)
+def test_strict_tuple_and_set_check_items(change: dict, message: str) -> None:
+    with pytest.raises(StrictError) as exc:
+        StrictSeqs.from_dict(change)
+    assert str(exc.value) == message
+
+
+def test_strict_tuple_and_set_from_json_are_lists() -> None:
+    with pytest.raises(StrictError):
+        resolve(StrictSeqs).validate_json('{"var": [1]}')
+
+
+def test_dump_tuple_and_set() -> None:
+    got = Seqs.from_dict({
+        "var": [1], "fixed": [1, "a"], "nums": [1], "frozen": [2], "points": [{"city": "a", "zip": 1}],
+    })
+    d = got.to_dict()
+    assert d["var"] == (1,) and d["fixed"] == (1, "a")
+    assert d["nums"] == {1} and d["nums"] is not got.nums
+    assert type(d["frozen"]) is frozenset
+    assert d["points"] == ({"city": "a", "zip": 1},)
+
+
+def test_dump_models_in_tuples_and_sets_of_any() -> None:
+    h = Holder.from_dict({"items": [], "by_name": {}, "anything": (addr(1), frozenset({2}))})
+    assert h.to_dict()["anything"] == ({"city": "a", "zip": 1}, frozenset({2}))
+
+
+def test_strict_items_must_match_container() -> None:
+    with pytest.raises(TypeError):
+        rustdantist.build((rustdantist.K_STRICT, "int", None, int, False, ((rustdantist.K_ANY, "Any", None),), True))
+    with pytest.raises(TypeError):
+        rustdantist.build((rustdantist.K_TUPLE, "tuple", None, (), True))
 
 
 # ---------- whitespace around numbers and bools ----------

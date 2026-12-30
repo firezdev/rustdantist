@@ -15,6 +15,8 @@ K_PYFUNC: Final[int]
 K_NONE: Final[int]
 K_MODELREF: Final[int]
 K_STRICT: Final[int]
+K_TUPLE: Final[int]
+K_SET: Final[int]
 
 class Validator:
     def validate(self, data: Any, /) -> Any: ...

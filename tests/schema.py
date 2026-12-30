@@ -143,11 +143,15 @@ def spec_of(tp: Any, strict: StrictMark | None = None) -> tuple:
         return (rs.K_UNION, _name(tp), None, tuple(spec_of(a, strict) for a in args), exact)
     if strict is not None and isinstance(cls := origin or tp, type):
         items: tuple = ()
-        if args and cls is list:
+        variadic = True
+        if cls is tuple and origin is tuple and args[-1:] != (...,):
+            # tuple[X, Y] and tuple[()]: a node per position
+            items, variadic = tuple(spec_of(a, strict) for a in args), False
+        elif args and cls in (list, set, frozenset, tuple):
             items = (spec_of(args[0], strict),)
         elif args and cls is dict:
             items = (spec_of(args[0], strict), spec_of(args[1], strict))
-        return (rs.K_STRICT, _name(tp), None, cls, strict.subclasses, items)
+        return (rs.K_STRICT, _name(tp), None, cls, strict.subclasses, items, variadic)
     if tp in _SIMPLE:
         return (_SIMPLE[tp], _name(tp), _custom_only(tp))
     if tp is list or origin is list:
@@ -155,6 +159,12 @@ def spec_of(tp: Any, strict: StrictMark | None = None) -> tuple:
     if tp is dict or origin is dict:
         k, v = args if args else (Any, Any)
         return (rs.K_DICT, _name(tp), _custom_only(tp), spec_of(k), spec_of(v))
+    if tp is tuple or origin is tuple:
+        if tp is tuple or args[-1:] == (...,):
+            return (rs.K_TUPLE, _name(tp), _custom_only(tp), (spec_of(args[0] if args else Any),), True)
+        return (rs.K_TUPLE, _name(tp), _custom_only(tp), tuple(spec_of(a) for a in args), False)
+    if (cls := origin or tp) in (set, frozenset):
+        return (rs.K_SET, _name(tp), _custom_only(tp), spec_of(args[0] if args else Any), cls is frozenset)
     if isinstance(tp, type) and issubclass(tp, Model):
         return (rs.K_MODELREF, tp.__name__, _custom_only(tp), tp)
     return (rs.K_PYFUNC, _name(tp), None, tp if isinstance(tp, type) else None, _fallback(tp))
