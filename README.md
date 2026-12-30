@@ -139,8 +139,9 @@ uv run pytest tests
 
 ## Release
 
-Wheels are built by GitHub Actions (`.github/workflows/ci.yml`) for Linux (glibc and musl),
-macOS and Windows on x86_64 and ARM, Python 3.11–3.14. The build runs only when the newest
+Wheels are built by GitHub Actions (`.github/workflows/ci.yml`) for Linux (glibc and musl)
+and Windows on x86_64 and ARM, Python 3.11–3.14. On macOS, pip builds the package from the
+source distribution, which needs a Rust toolchain. The build runs only when the newest
 pushed commit starts with `bump`, or manually from the Actions tab.
 
 1. Change `version` in `pyproject.toml` and `Cargo.toml` and commit only that, as the last commit:

@@ -105,40 +105,6 @@ jobs:
           uv pip install pytest
           pytest tests
 
-  macos:
-    needs: check
-    runs-on: ${{ matrix.platform.runner }}
-    strategy:
-      matrix:
-        platform:
-          - { runner: macos-15-intel, target: x86_64 }
-          - { runner: macos-latest, target: aarch64 }
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: ${{ env.PYTHON_VERSIONS }}
-      - name: Build wheels
-        uses: PyO3/maturin-action@v1
-        with:
-          target: ${{ matrix.platform.target }}
-          args: --release --out dist --find-interpreter
-          sccache: ${{ !startsWith(github.ref, 'refs/tags/') }}
-      - name: Upload wheels
-        uses: actions/upload-artifact@v6
-        with:
-          name: wheels-macos-${{ matrix.platform.target }}
-          path: dist
-      - uses: astral-sh/setup-uv@v7
-      - name: pytest
-        run: |
-          set -e
-          uv venv .venv --python 3.13
-          source .venv/bin/activate
-          uv pip install rustdantist --no-index --no-deps --find-links dist --reinstall
-          uv pip install pytest
-          pytest tests
-
   sdist:
     needs: check
     runs-on: ubuntu-latest
