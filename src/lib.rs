@@ -485,10 +485,16 @@ fn conv_dict<'py>(py: Python<'py>, key: &Node, item: &Node, v: &Bound<'py, PyAny
     Ok(Value(out.into_any()))
 }
 
+/// Same message as pydantist's tuple converter
+#[cold]
+fn tuple_length_error(expected: usize, got: usize) -> PyErr {
+    PyValueError::new_err(format!("tuple length mismatch: expected {expected}, got {got}"))
+}
+
 /// Validates items into a new tuple; a fixed tuple needs one item per node
 fn tuple_from<'py>(py: Python<'py>, items: &[Node], variadic: bool, src: &[Bound<'py, PyAny>]) -> Conv<'py> {
     if !variadic && src.len() != items.len() {
-        return Ok(Invalid);
+        return Err(tuple_length_error(items.len(), src.len()));
     }
     let mut out = Vec::with_capacity(src.len());
     for (i, x) in src.iter().enumerate() {
@@ -914,7 +920,7 @@ fn json_dict<'py>(py: Python<'py>, key: &Node, item: &Node, j: &JsonValue<'_>) -
 fn json_tuple<'py>(py: Python<'py>, items: &[Node], variadic: bool, j: &JsonValue<'_>) -> Conv<'py> {
     let JsonValue::Array(a) = j else { return Ok(NoRule) };
     if !variadic && a.len() != items.len() {
-        return Ok(Invalid);
+        return Err(tuple_length_error(items.len(), a.len()));
     }
     let mut out = Vec::with_capacity(a.len());
     for (i, x) in a.iter().enumerate() {

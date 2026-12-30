@@ -653,9 +653,9 @@ def test_tuple_items_and_models() -> None:
 @pytest.mark.parametrize(
     ("data", "error", "message"),
     [
-        ({"fixed": [1]}, InvalidValueError, "fixed: Invalid tuple[int, str] value: [1]"),
-        ({"fixed": [1, "a", 3]}, InvalidValueError, "fixed: Invalid tuple[int, str] value: [1, 'a', 3]"),
-        ({"empty": [1]}, InvalidValueError, "empty: Invalid tuple[()] value: [1]"),
+        ({"fixed": [1]}, ValueError, "tuple length mismatch: expected 2, got 1"),
+        ({"fixed": [1, "a", 3]}, ValueError, "tuple length mismatch: expected 2, got 3"),
+        ({"empty": [1]}, ValueError, "tuple length mismatch: expected 0, got 1"),
         ({"var": [1, "x"]}, InvalidValueError, "var[1]: Invalid int value: 'x'"),
         ({"var": "[1]"}, UnparseableError, "var: Unable to parse '[1]' as tuple[int, ...]"),
         ({"nums": [1, "x"]}, InvalidValueError, "nums[1]: Invalid int value: 'x'"),
@@ -663,6 +663,7 @@ def test_tuple_items_and_models() -> None:
     ],
 )
 def test_tuple_and_set_errors(data: dict, error: type, message: str) -> None:
+    # The length error is a plain ValueError, like the one of pydantist's converter
     for got in both(Seqs, data):
         assert got == (error, message)
 
